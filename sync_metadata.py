@@ -138,6 +138,17 @@ def _sync_metadata_to_text_block(metadata: dict) -> None:
         bpy.data.texts[text_name].write(content)
 
 
+def write_text_block(metadata: dict) -> None:
+    """Refresh the in-.blend metadata fallback.
+
+    Called from the ``save_pre`` handler, before Blender writes the file:
+    the text block is included in the saved .blend and the save clears the
+    dirty flag.  Writing it on load or after the save marked a freshly
+    opened/saved file as modified for no user edit.
+    """
+    _sync_metadata_to_text_block(metadata)
+
+
 def _load_metadata_from_text_block() -> dict | None:
     """Read metadata from the Blender text block cache.
 
@@ -163,11 +174,14 @@ def _load_metadata_from_text_block() -> dict | None:
 def load_sync_metadata(blend_filepath: str | None = None) -> dict:
     """Load sync metadata, trying sidecar file first, then text block cache.
 
+    Loading never writes the text block: doing so marked the freshly
+    opened .blend as modified.  The sidecar is authoritative; the text
+    block is only the fallback when the sidecar is missing.
+
     Returns a metadata dict (never None).
     """
     data = load_sync_metadata_from_sidecar(blend_filepath)
     if data.get("tracked_groups"):
-        _sync_metadata_to_text_block(data)
         return data
 
     text_data = _load_metadata_from_text_block()
@@ -178,10 +192,12 @@ def load_sync_metadata(blend_filepath: str | None = None) -> dict:
 
 
 def save_sync_metadata(metadata: dict, blend_filepath: str | None = None) -> bool:
-    """Save metadata to both sidecar file and text block."""
-    ok = save_sync_metadata_to_sidecar(metadata, blend_filepath)
-    _sync_metadata_to_text_block(metadata)
-    return ok
+    """Save metadata to the sidecar file only.
+
+    The text block is refreshed by the add-on ``save_pre`` handler so it
+    is part of the saved .blend (see :func:`write_text_block`).
+    """
+    return save_sync_metadata_to_sidecar(metadata, blend_filepath)
 
 
 # ---------------------------------------------------------------------------

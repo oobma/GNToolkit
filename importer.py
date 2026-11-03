@@ -12,6 +12,7 @@ mutating a global counter.
 from __future__ import annotations
 
 import logging
+import os
 import warnings
 
 import bpy
@@ -31,6 +32,7 @@ from .constants import (
     parse_interface_socket_variant,
 )
 from .error_tracker import ImportErrorTracker
+from .file_utils import sanitize_filename, write_json_file
 from .modifier_utils import (
     build_identifier_remap,
     remap_modifier_animation,
@@ -44,7 +46,7 @@ from .socket_utils import (
     attempt_create_item,
     find_robust_socket,
 )
-from .serializer import ensure_node_uids
+from .serializer import ensure_node_uids, serialize_node_tree
 from .hash_utils import node_socket_is_active
 
 _log = logging.getLogger("GNToolkit.importer")
@@ -2377,6 +2379,27 @@ def merge_derived_groups(json_cache: dict) -> dict:
     return json_cache
 
 
+def backup_group_tree(tree, backup_dir: str) -> str:
+    """Write a restorable standalone copy before overwriting *tree*.
+
+    ``backup_dir`` may be absolute or ``//``-relative.  The extension is
+    ``.pre-import.json.bak`` (not ``.json``) so folder scans and
+    ``gnt_check`` never pick the backup up as a recipe.  Raises if the
+    copy cannot be written; callers must not overwrite in that case.
+    """
+    if not backup_dir:
+        raise RuntimeError("No backup directory")
+    directory = (bpy.path.abspath(backup_dir)
+                 if backup_dir.startswith("//")
+                 else os.path.abspath(backup_dir))
+    os.makedirs(directory, exist_ok=True)
+    stem = sanitize_filename(tree.name, fallback="group")
+    path = os.path.join(directory, stem + ".pre-import.json.bak")
+    data = serialize_node_tree(tree, derived=False, assign_uids=False)
+    write_json_file(path, data)
+    return path
+
+
 def import_node_tree_recursive(
     data: dict,
     json_cache: dict,
@@ -2386,6 +2409,7 @@ def import_node_tree_recursive(
     _visiting: set | None = None,
     *,
     overwrite_existing: bool | None = None,
+    backup_dir: str | None = None,
 ):
     """Reconstruct a node tree from its JSON representation.
 
@@ -2431,6 +2455,10 @@ def import_node_tree_recursive(
         snapshots and restores the external connections of consumer groups
         around the rebuild; ``False`` raises ``RuntimeError`` instead of
         rebuilding.  The hard default (``False``) is planned for 0.5.0.
+    backup_dir : str, optional (keyword-only)
+        When set and the tree already exists, write a restorable
+        ``<name>.pre-import.json.bak`` before rebuilding.  If the backup
+        cannot be written, the rebuild is aborted.
 
     Raises
     ------
@@ -2473,6 +2501,8 @@ def import_node_tree_recursive(
                 "overwrite_existing=True).",
                 UserWarning, stacklevel=2,
             )
+    if existing is not None and backup_dir:
+        backup_group_tree(existing, backup_dir)
     saved = None
     if existing is not None and overwrite_existing:
         from .sync_manager import SyncManager

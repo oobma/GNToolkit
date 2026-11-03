@@ -439,6 +439,10 @@ class SyncManager:
         self.commit_suggestion: str = ""
         self._staged: set = set()
         self._merge_sessions: dict[str, dict] = {}
+        self.metadata_too_new: bool = False
+        self.metadata_notice: str = ""
+        self.last_export_error: str = ""
+        self.last_rename_notice: str = ""
 
     # --- Load / save -------------------------------------------------------
 
@@ -455,6 +459,8 @@ class SyncManager:
         self._staged.clear()
         self._check_remaining = []
         self._check_total = 0
+        self.metadata_too_new = False
+        self.metadata_notice = ""
         self._ensure_hash_version()
 
     def _owner_for_entry(self, info: dict):
@@ -482,26 +488,32 @@ class SyncManager:
                 count += 1
         return count
 
-    def save(self) -> bool:
-        if not self._dirty:
+    def save(self, force: bool = False) -> bool:
+        if not self._dirty and not force:
             return True
         ok = save_sync_metadata(self.metadata)
         if ok:
             self._dirty = False
         return ok
 
-    def _relativize_json_paths(self) -> bool:
+    def _relativize_json_paths(self, blend_filepath: str | None = None) -> bool:
         """Rewrite stored JSON paths to blend-relative (//) form.
 
         Groups tracked before the .blend was first saved keep absolute
         JSON paths (there was no blend directory to make them relative
-        to).  This is called on every save (save_post handler): once a
+        to).  This is called on every save (save_pre handler): once a
         filepath exists, such paths are converted to relative form so
-        the project stays portable.  Paths outside the blend directory
-        or on another drive are left absolute (make_json_path_relative
-        guarantees this).  Returns True when any path changed.
+        the project stays portable.  ``blend_filepath`` is the path being
+        saved (Save As must use the NEW path, because ``bpy.data.filepath``
+        may still hold the old one in ``save_pre``).  Paths outside the
+        blend directory or on another drive are left absolute
+        (make_json_path_relative guarantees this).  Returns True when any
+        path changed.
         """
-        blend_dir = self._saved_blend_dir()
+        if blend_filepath:
+            blend_dir = os.path.dirname(os.path.abspath(blend_filepath))
+        else:
+            blend_dir = self._saved_blend_dir()
         if not blend_dir:
             return False
         changed = False
@@ -536,9 +548,32 @@ class SyncManager:
         JSON uses).  Embedded trees (materials/worlds) take the same
         path.  No-op when both versions match.
         """
-        policy_stale = (self.metadata.get("policy_version")
-                        != DERIVED_POLICY_VERSION)
-        hash_stale = self.metadata.get("hash_version") != HASH_VERSION
+        stored_hash = self.metadata.get("hash_version")
+        stored_policy = self.metadata.get("policy_version")
+        hash_newer = (isinstance(stored_hash, int)
+                      and stored_hash > HASH_VERSION)
+        policy_newer = (isinstance(stored_policy, int)
+                        and stored_policy > DERIVED_POLICY_VERSION)
+        if hash_newer or policy_newer:
+            # Never re-stamp a newer sidecar downwards: 0.4.4 would
+            # silently flatten a policy it does not understand.  Leave the
+            # file untouched and let the UI warn.
+            self.metadata_too_new = True
+            bits = []
+            if hash_newer:
+                bits.append("hash v%s > v%s" % (stored_hash, HASH_VERSION))
+            if policy_newer:
+                bits.append("policy v%s > v%s"
+                            % (stored_policy, DERIVED_POLICY_VERSION))
+            self.metadata_notice = (
+                "This project was tracked by a newer GNToolkit (%s). "
+                "Baselines were not changed; upgrade the add-on before "
+                "saving." % ", ".join(bits))
+            _log.warning(self.metadata_notice)
+            return
+
+        policy_stale = stored_policy != DERIVED_POLICY_VERSION
+        hash_stale = stored_hash != HASH_VERSION
         if not policy_stale and not hash_stale:
             return
         tracked = self.metadata.get("tracked_groups", {})
@@ -2170,39 +2205,41 @@ class SyncManager:
         the same JSON file (cascade update).
         """
         self._clear_load_report()
+        self.last_export_error = ""
+        self.last_rename_notice = ""
         info = get_tracked_group(self.metadata, sync_uuid)
         if info is None:
+            self.last_export_error = "Entry is no longer tracked."
             return False
 
         json_path = resolve_json_path(info.get("json_path", ""), self._blend_dir())
         if not json_path:
+            self.last_export_error = "The JSON path could not be resolved."
             return False
 
-        # Per-entry safety check: only block if THIS entry's hash changed
-        if not force and os.path.isfile(json_path):
-            current_json_hash = entry_json_hash(json_path, info)
-            if current_json_hash is None:
-                current_json_hash = canonical_hash_from_json_path(json_path)
-            last_known_hash = info.get("last_json_hash", "")
-            if current_json_hash != last_known_hash and last_known_hash:
-                return False
-
         blend_name = info.get("blend_name", "")
+        old_name = blend_name
         kind = entry_kind(info)
         tree = resolve_entry_tree(sync_uuid, info)
         if tree is None:
+            self.last_export_error = "The .blend no longer has this entry."
             return False
         owner = (resolve_owner(kind, blend_name, sync_uuid)
                  if kind != "group" else None)
         if kind != "group" and owner is None:
+            self.last_export_error = "The .blend no longer has this owner."
             return False
+        new_name = tree.name if kind == "group" else owner.name
+        renamed = bool(new_name and new_name != blend_name)
+        section = entry_section(info)
 
         lock = JsonLock(json_path)
         if not lock.acquire():
+            self.last_export_error = "Could not lock the JSON file."
             return False
 
         try:
-            # Surgical update: read existing JSON, update only this group
+            # Surgical update: read existing JSON, update only this entry
             if os.path.isfile(json_path):
                 master_data = read_json_tolerant(json_path)
                 if master_data is None:
@@ -2222,28 +2259,113 @@ class SyncManager:
                     "modifiers": [],
                 }
 
-            # Normalize standalone single-group exports to package shape
-            master_data = _ensure_package_shape(master_data)
+            # Normalize standalone exports to the package shape
+            master_data = _ensure_entry_package_shape(master_data, kind)
+            entries = master_data.get(section)
+            if not isinstance(entries, dict):
+                entries = {}
+                master_data[section] = entries
+
+            # Repair a package whose key no longer matches the entry name
+            # (a partially saved rename): the metadata and the datablock
+            # already agree, but the JSON key is still the old one.
+            repaired_key = False
+            if blend_name not in entries:
+                candidates = [
+                    key for key, data in entries.items()
+                    if isinstance(data, dict) and data.get("name") == blend_name
+                ]
+                if len(candidates) == 1:
+                    candidate = candidates[0]
+                    last_hash = info.get("last_json_hash", "")
+                    if (not force and last_hash
+                            and canonical_hash_from_json_data(
+                                entries[candidate]) != last_hash):
+                        self.last_export_error = (
+                            "The JSON was modified externally; Pull first or "
+                            "resolve the conflict.")
+                        return False
+                    entries[blend_name] = entries.pop(candidate)
+                    repaired_key = True
+                elif len(candidates) > 1:
+                    self.last_export_error = (
+                        "Several package entries claim '%s'; resolve the "
+                        "duplicate before saving." % blend_name)
+                    return False
+
+            if renamed:
+                # A tracked datablock was renamed.  Move the package key too:
+                # writing under the old key with the new internal name left
+                # the entry unfindable and blocked the next Save.
+                old_entry = entries.get(blend_name)
+                new_entry = entries.get(new_name)
+                if old_entry is not None and new_entry is not None:
+                    self.last_export_error = (
+                        "Both '%s' and '%s' exist in the package; resolve "
+                        "the duplicate before saving." % (blend_name, new_name))
+                    return False
+                if new_entry is None and old_entry is not None:
+                    entry_name = old_entry.get("name")
+                    if entry_name not in (None, blend_name, new_name):
+                        self.last_export_error = (
+                            "The package entry '%s' belongs to '%s'; refusing "
+                            "to move it." % (blend_name, entry_name))
+                        return False
+                    old_hash = canonical_hash_from_json_data(old_entry)
+                    last_hash = info.get("last_json_hash", "")
+                    if not force and last_hash and old_hash != last_hash:
+                        self.last_export_error = (
+                            "The JSON was modified externally; Pull first or "
+                            "resolve the conflict.")
+                        return False
+                    entries[new_name] = entries.pop(blend_name)
+                elif new_entry is not None and not force:
+                    last_hash = info.get("last_json_hash", "")
+                    if (last_hash
+                            and canonical_hash_from_json_data(new_entry) != last_hash):
+                        self.last_export_error = (
+                            "The package already has '%s' with different "
+                            "content; resolve the duplicate before saving."
+                            % new_name)
+                        return False
+                elif new_entry is None and os.path.isfile(json_path) and not force:
+                    self.last_export_error = (
+                        "The package has no entry for '%s'; Pull first or "
+                        "save with force." % blend_name)
+                    return False
+                update_tracked_group(self.metadata, sync_uuid,
+                                     blend_name=new_name)
+                blend_name = new_name
+            else:
+                # Per-entry safety check: only block if THIS entry's hash changed
+                if not force and not repaired_key and os.path.isfile(json_path):
+                    current_json_hash = entry_json_hash(json_path, info)
+                    if current_json_hash is None:
+                        current_json_hash = canonical_hash_from_json_path(json_path)
+                    last_known_hash = info.get("last_json_hash", "")
+                    if current_json_hash != last_known_hash and last_known_hash:
+                        self.last_export_error = (
+                            "The JSON was modified externally; Pull first or "
+                            "resolve the conflict.")
+                        return False
 
             # Serialize ONLY the modified entry (no dependency chain).
             # The external-dependency policy decides whether the entry
             # carries copies of its untracked dependencies.
             policy = resolve_derived_policy(info)
             if kind == "group":
-                master_data["node_groups"][blend_name] = serialize_node_tree(
+                entries[blend_name] = serialize_node_tree(
                     tree, derived=entry_derived(tree, policy),
                     assign_uids=True)
             else:
-                package_put(master_data, info,
-                            serialize_embedded_entry(
-                                owner, kind,
-                                derived=entry_derived(tree, policy),
-                                assign_uids=True))
-            serialized_dict = {blend_name: package_entry(master_data, info)}
+                entries[blend_name] = serialize_embedded_entry(
+                    owner, kind, derived=entry_derived(tree, policy),
+                    assign_uids=True)
+            serialized_dict = {blend_name: entries.get(blend_name)}
 
             write_json_file(json_path, master_data)
 
-            # Update primary entry hashes
+            # Update primary entry hashes (info now carries the new name)
             new_blend_hash = entry_blend_hash(sync_uuid, info)
             new_json_hash = entry_json_hash(json_path, info)
             if new_json_hash is None:
@@ -2254,7 +2376,6 @@ class SyncManager:
                 last_blend_hash=new_blend_hash,
                 last_json_hash=new_json_hash,
                 last_json_mtime=new_mtime,
-                blend_name=(tree.name if kind == "group" else blend_name),
             )
 
             # Cascade: update per-group hashes for all groups in this JSON
@@ -2268,9 +2389,90 @@ class SyncManager:
                 if ig.get("json_path", "") == info.get("json_path", ""):
                     self._status_cache.pop(uid, None)
 
+            if renamed:
+                consumers = self._rename_consumer_count(
+                    sync_uuid, old_name, new_name, section, entries)
+                if consumers:
+                    self.last_rename_notice = (
+                        "Renamed '%s' -> '%s'. %d consumer(s) still reference "
+                        "the old name; update them or Pull after saving."
+                        % (old_name, new_name, consumers))
+                else:
+                    self.last_rename_notice = (
+                        "Renamed '%s' -> '%s'." % (old_name, new_name))
+
             return True
         finally:
             lock.release()
+
+    def _plan_entry_rename(self, master_data, info, tree, owner):
+        """Move a batch entry to its current datablock name.
+
+        Returns ``(old_name, new_name)``.  The metadata is NOT changed
+        here: the caller applies the new name only after the JSON write
+        succeeds, so a failed batch does not leave the sidecar pointing
+        at an entry that was never written.
+        """
+        kind = entry_kind(info)
+        old_name = info.get("blend_name", "")
+        new_name = (tree.name if kind == "group"
+                    else getattr(owner, "name", old_name))
+        section = entry_section(info)
+        entries = master_data.setdefault(section, {})
+        if not isinstance(entries, dict):
+            entries = {}
+            master_data[section] = entries
+
+        if old_name not in entries:
+            candidates = [
+                key for key, data in entries.items()
+                if isinstance(data, dict) and data.get("name") == old_name
+            ]
+            if len(candidates) > 1:
+                raise RuntimeError(
+                    "Several package entries claim '%s'" % old_name)
+            if len(candidates) == 1:
+                entries[old_name] = entries.pop(candidates[0])
+
+        if new_name and new_name != old_name:
+            if old_name in entries and new_name in entries:
+                raise RuntimeError(
+                    "Both '%s' and '%s' exist in the package"
+                    % (old_name, new_name))
+            if old_name in entries:
+                entries[new_name] = entries.pop(old_name)
+        return old_name, new_name
+
+    def _rename_consumer_count(self, sync_uuid, old_name, new_name,
+                               section, entries):
+        """Entries that still reference *old_name* after a rename.
+
+        Metadata dependencies are fast and cover other files; scanning the
+        package entries catches stale metadata inside the same file.  This
+        is a warning only: the consumer JSON is never rewritten here.
+        """
+        consumers = set()
+        for other_uid, other in self.metadata.get("tracked_groups", {}).items():
+            if other_uid == sync_uuid:
+                continue
+            if sync_uuid in (other.get("depends_on") or []):
+                consumers.add(other.get("blend_name") or other_uid)
+        if section == "node_groups" and isinstance(entries, dict):
+            for key, data in entries.items():
+                if key == new_name or not isinstance(data, dict):
+                    continue
+                for node in data.get("nodes", []):
+                    if (isinstance(node, dict)
+                            and node.get("node_tree_reference") == old_name):
+                        consumers.add(key)
+                        break
+        return len(consumers)
+
+    def take_rename_notice(self) -> str:
+        """Return and clear the last rename warning (UI/operators)."""
+        notice = self.last_rename_notice
+        self.last_rename_notice = ""
+        return notice
 
     def ignore_changes(self, sync_uuid: str) -> None:
         """Mark a tracked group as ignored.
@@ -3292,6 +3494,7 @@ class SyncManager:
         skipped = 0
         errors = 0
         done = 0
+        rename_pairs = []
 
         blend_dir = self._saved_blend_dir()
         if blend_dir:
@@ -3363,28 +3566,37 @@ class SyncManager:
                         "modifiers": [],
                     }
 
-                # Normalize standalone single-group exports to package shape
-                master_data = _ensure_package_shape(master_data)
+                # Normalize standalone exports to the package shape
+                master_data = _ensure_entry_package_shape(
+                    master_data, entry_kind(entries_to_export[0][0]))
 
                 # Update only the tracked entries in-place
                 serialized_dict = {}
+                local_renames = []
                 for info_e, tree_e, owner_e in entries_to_export:
                     kind_e = entry_kind(info_e)
-                    name_e = info_e.get("blend_name", "")
+                    old_e, name_e = self._plan_entry_rename(
+                        master_data, info_e, tree_e, owner_e)
+                    section_e = entry_section(info_e)
+                    entries_e = master_data[section_e]
                     policy_e = resolve_derived_policy(info_e)
                     derived_e = entry_derived(tree_e, policy_e)
                     if kind_e == "group":
-                        master_data["node_groups"][name_e] = serialize_node_tree(
+                        entries_e[name_e] = serialize_node_tree(
                             tree_e, derived=derived_e, assign_uids=True)
-                        serialized_dict[name_e] = master_data["node_groups"][name_e]
                     else:
-                        package_put(master_data, info_e,
-                                    serialize_embedded_entry(
-                                        owner_e, kind_e, derived=derived_e,
-                                        assign_uids=True))
-                        serialized_dict[name_e] = package_entry(master_data, info_e)
+                        entries_e[name_e] = serialize_embedded_entry(
+                            owner_e, kind_e, derived=derived_e,
+                            assign_uids=True)
+                    serialized_dict[name_e] = entries_e[name_e]
+                    if name_e != old_e:
+                        local_renames.append((info_e, old_e, name_e))
 
                 write_json_file(json_path, master_data)
+
+                for info_e, old_e, name_e in local_renames:
+                    info_e["blend_name"] = name_e
+                    rename_pairs.append((old_e, name_e))
 
                 new_mtime = os.path.getmtime(json_path)
 
@@ -3405,7 +3617,9 @@ class SyncManager:
                   exported, skipped, errors)
         if context and hasattr(context, 'workspace') and context.workspace:
             context.workspace.status_text_set(f"Export All: done ({exported} exported, {skipped} skipped)")
-        return {"exported": exported, "skipped": skipped, "errors": errors}
+        return {"exported": exported, "skipped": skipped, "errors": errors,
+                "renamed": len(rename_pairs),
+                "rename_notes": ["%s -> %s" % pair for pair in rename_pairs]}
 
     def export_all_modified(self, force: bool = False, context=None) -> dict:
         """Export only groups that are BLEND_MODIFIED or CONFLICT.
@@ -3446,7 +3660,8 @@ class SyncManager:
                   to_export_count, total, skipped)
 
         if not groups_to_export:
-            return {"exported": 0, "skipped": skipped, "errors": 0}
+            return {"exported": 0, "skipped": skipped, "errors": 0,
+                    "renamed": 0, "rename_notes": []}
 
         # Group by JSON path for batch export
         json_groups: dict[str, list[str]] = {}
@@ -3459,6 +3674,7 @@ class SyncManager:
 
         exported = 0
         errors = 0
+        rename_pairs = []
 
         blend_dir = self._saved_blend_dir()
         if blend_dir:
@@ -3509,28 +3725,37 @@ class SyncManager:
                     errors += len(uids)
                     continue
 
-                # Normalize standalone single-group exports to package shape
-                master_data = _ensure_package_shape(master_data)
+                # Normalize standalone exports to the package shape
+                master_data = _ensure_entry_package_shape(
+                    master_data, entry_kind(entries_to_serialize[0][0]))
 
                 # Serialize and update only the modified entries
                 serialized_dict = {}
+                local_renames = []
                 for info_e, tree_e, owner_e in entries_to_serialize:
                     kind_e = entry_kind(info_e)
-                    name_e = info_e.get("blend_name", "")
+                    old_e, name_e = self._plan_entry_rename(
+                        master_data, info_e, tree_e, owner_e)
+                    section_e = entry_section(info_e)
+                    entries_e = master_data[section_e]
                     policy_e = resolve_derived_policy(info_e)
                     derived_e = entry_derived(tree_e, policy_e)
                     if kind_e == "group":
-                        master_data["node_groups"][name_e] = serialize_node_tree(
+                        entries_e[name_e] = serialize_node_tree(
                             tree_e, derived=derived_e, assign_uids=True)
-                        serialized_dict[name_e] = master_data["node_groups"][name_e]
                     else:
-                        package_put(master_data, info_e,
-                                    serialize_embedded_entry(
-                                        owner_e, kind_e, derived=derived_e,
-                                        assign_uids=True))
-                        serialized_dict[name_e] = package_entry(master_data, info_e)
+                        entries_e[name_e] = serialize_embedded_entry(
+                            owner_e, kind_e, derived=derived_e,
+                            assign_uids=True)
+                    serialized_dict[name_e] = entries_e[name_e]
+                    if name_e != old_e:
+                        local_renames.append((info_e, old_e, name_e))
 
                 write_json_file(json_path, master_data)
+
+                for info_e, old_e, name_e in local_renames:
+                    info_e["blend_name"] = name_e
+                    rename_pairs.append((old_e, name_e))
 
                 # Update hashes for all groups sharing this JSON
                 new_mtime = os.path.getmtime(json_path)
@@ -3553,7 +3778,9 @@ class SyncManager:
                   exported, skipped, errors)
         if context and hasattr(context, 'workspace') and context.workspace:
             context.workspace.status_text_set(f"Export Modified: done ({exported} exported, {errors} errors)")
-        return {"exported": exported, "skipped": skipped, "errors": errors}
+        return {"exported": exported, "skipped": skipped, "errors": errors,
+                "renamed": len(rename_pairs),
+                "rename_notes": ["%s -> %s" % pair for pair in rename_pairs]}
 
     def _build_pull_graphs(self, json_data_cache: dict, modified_json_paths: set):
         """Build the dependency graphs and hash caches for a pull.

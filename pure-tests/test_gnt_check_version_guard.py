@@ -56,7 +56,8 @@ with open(json_path, "w", encoding="utf-8") as f:
     json.dump(group, f)
 
 
-def write_sidecar(path, hash_version, with_version=True, h=good_hash):
+def write_sidecar(path, hash_version, with_version=True, h=good_hash,
+                  policy_version=None):
     side = {
         "version": "0.3.1",
         "tracked_groups": {
@@ -66,6 +67,8 @@ def write_sidecar(path, hash_version, with_version=True, h=good_hash):
     }
     if with_version:
         side["hash_version"] = hash_version
+    if policy_version is not None:
+        side["policy_version"] = policy_version
     with open(path, "w", encoding="utf-8") as f:
         json.dump(side, f)
 
@@ -102,6 +105,21 @@ proc = subprocess.run(
     capture_output=True, text=True)
 check("6: the real CLI exits 3 too", proc.returncode == 3,
       f"exit={proc.returncode} err={proc.stderr.strip()!r}")
+
+current_policy = gnt_check._current_policy_version()
+side_policy_new = os.path.join(tmp, "policy_new.gntsync")
+write_sidecar(side_policy_new, current, policy_version=current_policy + 1)
+code, out = run_main([tmp, "--baseline", side_policy_new])
+check("7: newer dependency policy exits 3", code == 3, f"exit={code}")
+check("8: policy message is actionable",
+      "external-dependency policy" in out and "same release" in out,
+      out.strip())
+
+side_policy_old = os.path.join(tmp, "policy_old.gntsync")
+write_sidecar(side_policy_old, current, policy_version=0)
+code, out = run_main([tmp, "--baseline", side_policy_old])
+check("9: older dependency policy still compares", code == 0,
+      f"exit={code} out={out.strip()!r}")
 
 print()
 print(f"=== RESULTS: {len(PASSED)} passed, {len(FAILED)} failed ===")

@@ -54,7 +54,9 @@ python gnt_check.py NodeGroups/ --baseline project.blend.gntsync --health
 
 All audits support `--json`. The duplicate audit is informational; the
 health audit fails under `--strict` only on hard problems (unreadable
-files, conflict markers).
+files, conflict markers). Its `name_mismatches` list flags package
+entries whose key no longer matches the internal entry name (a rename
+left half-saved); saving the group once repairs it.
 
 ### Compare projects and Blender versions
 
@@ -89,7 +91,19 @@ python gnt_check.py --merge HEAD~1 HEAD theirs --repo . --subdir NodeGroups
 ```
 
 `--diff` summarizes interface items, nodes added/removed (grouped by name
-prefix), value/property changes and re-linked connections. Node renames
+prefix), value/property changes and re-linked connections. The default
+report is unchanged; three views make review cheaper on old migrations:
+
+```bash
+python gnt_check.py --diff old/NodeGroups new/NodeGroups --content
+python gnt_check.py --diff old/NodeGroups new/NodeGroups --custom
+python gnt_check.py --diff old/NodeGroups new/NodeGroups --summary --json
+```
+
+`--content` hides custom-property lines and pure layout moves,
+`--custom` keeps only custom-property changes, and `--summary` adds the
+content/custom-only counts. `--json` emits the same data as a parseable
+payload. Node renames
 are matched with the same identity rules as the merge (UIDs first, then
 type/signature/topology) and reported as `old -> new`; their edits and
 links stay attached to the renamed node. Custom properties of nodes,
@@ -122,6 +136,24 @@ Geometry Nodes, Shader and Compositor groups plus materials and worlds,
 including graph merge and `merge_version` 4. Older tags may cover less.
 Check the release notes for the tag you fetch. The decision core is
 `merge.py` (pure Python, the same canonical rules as the hasher).
+
+### Normalizing folder exports
+
+Folder exports write one standalone JSON per group. The first Save on a
+tracked standalone rewrites it as a one-group package (and adds node
+identities), which can produce a large one-time diff. Run the conversion
+explicitly when you want that commit isolated:
+
+```bash
+python gnt_check.py --normalize NodeGroups --summary   # dry-run
+python gnt_check.py --normalize NodeGroups --write     # apply
+```
+
+`--write` keeps a `.json.bak` copy next to each changed file unless
+`--no-backup` is passed. It wraps standalone group files only, does not
+invent `node_uids` (the next Save assigns them from the `.blend`), and a
+second run writes nothing. Embedded material/world standalone files are
+reported as skipped.
 
 ### Diagrams
 
@@ -210,11 +242,21 @@ folder export, rebuilds children before parents, shares one interface map
 for the whole batch (that map translates the socket identifiers stored in
 parent-group links, so it must never be cleared between groups),
 recreates embedded materials/worlds and applies modifier tasks. It returns
-the same counts the modal reports.
+the same counts the modal reports plus `seconds`, `warnings`, `issues`
+and `records` (a list of `{level, message}` entries), so a CI script does
+not need to parse console output.
 
-`bpy.ops.gn.import_batch_json(filepath=..., 'EXEC_DEFAULT')` uses it
-automatically when there is no window, so CI can import a package with the
-installed extension and no repository script. `import_node_tree_recursive`
+Pass `backup_dir=...` to keep a restorable
+`<name>.pre-import.json.bak` of every existing group before it is
+rebuilt. A failed backup aborts that group instead of overwriting it.
+The keyword is also accepted by `import_node_tree_recursive`; the batch
+dialog exposes the same option (off by default).
+
+`bpy.ops.gn.import_batch_json(filepath=..., 'EXEC_DEFAULT')` uses the
+synchronous path (no modal progress loop) for scripts and background
+sessions, so CI can import a package with the installed extension and no
+repository script. The UI button keeps the modal progress bar and Cancel
+button. `import_node_tree_recursive`
 remains the low-level entry point for a single tree: it rebuilds a group
 that already exists only with `overwrite_existing=True` (external consumer
 links are saved and restored), raises with `False`, and keeps the

@@ -144,6 +144,9 @@ remote support.
     snapshot. In a package layout the file is the unit: the groups it
     contains travel together, and no JSON is ever written in parts.
     `Stage all` / `Unstage all` act on every changed/staged tracked file.
+    The index is written before the button returns, so **Commit staged**
+    immediately after staging sees the file (the old queued stage could
+    report "Nothing staged").
   - **Commit staged (N)** — disabled while the index has no tracked JSON.
     Opens a dialog for the commit message and commits **exactly what is
     staged** (never `git add -A`, never the .blend). If the index already

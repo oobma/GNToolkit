@@ -275,6 +275,26 @@ def unstage_paths(repo_root, rel_paths):
     return fn(repo_root, rel_paths)
 
 
+def stage_now(repo_root, action, rel_paths):
+    """Stage/unstage synchronously and update the panel cache.
+
+    The local index write is fast; doing it before returning removes the
+    stage-then-commit race (the commit used to read the index before the
+    queued stage job had written it).  The status refresh stays async.
+    """
+    backend = _backend()
+    if backend is None:
+        return False, "No Git engine available"
+    fn = getattr(backend, action + "_paths", None)
+    if fn is None:
+        return False, "The Git engine does not support staging"
+    ok, detail = fn(repo_root, list(rel_paths))
+    if ok:
+        _patch_stage_cache(repo_root, action, list(rel_paths))
+        queue_status_refresh()
+    return ok, detail
+
+
 def read_index_blob(repo_root, rel_path):
     """Bytes of the staged (index) version of *rel_path*, or None."""
     backend = _backend()
@@ -653,19 +673,7 @@ def _job_stage(payload):
     repo = payload["repo"]
     action = payload.get("action", "stage")
     rel_paths = list(payload.get("rel_paths") or [])
-    backend = _backend()
-    if backend is None:
-        return {"ok": False, "detail": "No Git engine available",
-                "action": action}
-    fn = getattr(backend, action + "_paths", None)
-    if fn is None:
-        return {"ok": False,
-                "detail": "The Git engine does not support staging",
-                "action": action}
-    ok, detail = fn(repo, rel_paths)
-    if ok:
-        _patch_stage_cache(repo, action, rel_paths)
-        queue_status_refresh()
+    ok, detail = stage_now(repo, action, rel_paths)
     return {"ok": ok, "detail": detail, "action": action,
             "count": len(rel_paths)}
 

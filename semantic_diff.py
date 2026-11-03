@@ -404,6 +404,50 @@ def compare_groups(a: dict, b: dict) -> dict | None:
     }
 
 
+def filter_group_result(result: dict | None, mode: str = "all"):
+    """Filter a compare_groups() result for the CLI views.
+
+    ``content`` hides custom-property lines and pure layout moves;
+    ``custom`` keeps only custom-property changes.  ``all`` is the
+    historical report and must stay byte-compatible.
+    """
+    if result is None or mode == "all":
+        return result
+    if mode == "content":
+        out = dict(result)
+        out["custom"] = []
+        out["custom_count"] = 0
+        out["moved"] = 0
+        changed = []
+        for node, changes in result.get("changed", []):
+            kept = [c for c in changes if not c.startswith("custom ")]
+            if kept:
+                changed.append((node, kept))
+        out["changed"] = changed
+        content_fields = ("interface", "renamed", "added", "removed",
+                          "changed", "new_links", "gone_links", "relinked",
+                          "internal")
+        if not any(out.get(field) for field in content_fields):
+            return None
+        return out
+    if mode == "custom":
+        if not result.get("custom") and not result.get("custom_count"):
+            return None
+        out = dict(result)
+        for field in ("interface", "renamed", "added", "removed",
+                      "new_links", "gone_links", "relinked", "internal"):
+            out[field] = []
+        out["moved"] = 0
+        changed = []
+        for node, changes in result.get("changed", []):
+            kept = [c for c in changes if c.startswith("custom ")]
+            if kept:
+                changed.append((node, kept))
+        out["changed"] = changed
+        return out
+    return result
+
+
 def format_group_report(name: str, result: dict) -> list:
     """Readable report lines for one changed group (gnt_check --diff)."""
     lines = ["== %s  (%d -> %d nodes, %d -> %d links)" % (

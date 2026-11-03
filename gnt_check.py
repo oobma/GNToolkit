@@ -141,6 +141,13 @@ def _current_hash_version():
     return getattr(sys.modules.get("gnt_core.constants"), "HASH_VERSION", None)
 
 
+def _current_policy_version():
+    """External-dependency policy version known to this checker."""
+    _load_hash_utils()
+    return getattr(sys.modules.get("gnt_core.constants"),
+                   "DERIVED_POLICY_VERSION", None)
+
+
 def _baseline_version_problem(path: str) -> str | None:
     """Return a message when a sidecar baseline cannot be compared here.
 
@@ -160,17 +167,26 @@ def _baseline_version_problem(path: str) -> str | None:
         return None
     stored = data.get("hash_version")
     current = _current_hash_version()
-    if stored == current:
-        return None
     name = os.path.basename(path)
-    if not isinstance(stored, int):
-        return (f"baseline '{name}' has no hash algorithm version (old "
-                f"sidecar): open the project once with the current add-on to "
-                f"re-stamp it")
-    return (f"baseline '{name}' was written with hash algorithm v{stored} but "
-            f"this checker uses v{current}: use gnt_check.py from the same "
-            f"release as the add-on that maintains the baseline, or open the "
-            f"project once with the current add-on to re-stamp it")
+    if stored != current:
+        if not isinstance(stored, int):
+            return (f"baseline '{name}' has no hash algorithm version (old "
+                    f"sidecar): open the project once with the current add-on "
+                    f"to re-stamp it")
+        return (f"baseline '{name}' was written with hash algorithm v{stored} "
+                f"but this checker uses v{current}: use gnt_check.py from the "
+                f"same release as the add-on that maintains the baseline, or "
+                f"open the project once with the current add-on to re-stamp "
+                f"it")
+    stored_policy = data.get("policy_version")
+    current_policy = _current_policy_version()
+    if (isinstance(stored_policy, int) and isinstance(current_policy, int)
+            and stored_policy > current_policy):
+        return (f"baseline '{name}' was written with external-dependency "
+                f"policy v{stored_policy} but this checker knows v"
+                f"{current_policy}: use the checker from the same release as "
+                f"the add-on that maintains the baseline")
+    return None
 
 
 def _load_baseline(path: str, base_dir: str):
@@ -390,6 +406,101 @@ def run_duplicates(folder: str, as_json: bool) -> int:
     return 0
 
 
+def _normalize_one(data):
+    """Return (package_data, reason) for a standalone group JSON."""
+    if not isinstance(data, dict):
+        return None, "not an object"
+    if data.get("type") == "GN_UNIFIED_PACKAGE" or "node_groups" in data:
+        return None, "already a package"
+    if "owner_settings" in data or "materials" in data or "worlds" in data:
+        return None, "embedded owner (not normalized)"
+    name = data.get("name")
+    if not data.get("nodes") or not isinstance(name, str) or not name:
+        return None, "not a standalone group"
+    const = _load_constants()
+    return {
+        "version": getattr(const, "ADDON_VERSION", "0"),
+        "type": "GN_UNIFIED_PACKAGE",
+        "export_method": getattr(const, "PACKAGE_EXPORT_METHOD", ""),
+        "node_groups": {name: data},
+        "modifiers": [],
+    }, ""
+
+
+def run_normalize(target: str, write: bool, backup: bool,
+                  as_json: bool) -> int:
+    """Wrap standalone group JSONs in the unified package shape.
+
+    Dry-run by default.  ``write=True`` writes atomically and keeps a
+    ``.json.bak`` copy unless ``backup=False``.  No ``node_uids`` are
+    invented: the next Save assigns them from the .blend.
+    """
+    if not os.path.exists(target):
+        print(f"error: target not found: {target}")
+        return 2
+    files = _scan_folder(target) if os.path.isdir(target) else [target]
+    if not files:
+        print("error: no JSON files found")
+        return 2
+    hu = _load_hash_utils()
+    from file_utils import write_file_bytes, write_json_file
+
+    would_change = []
+    written = []
+    unchanged = 0
+    skipped = []
+    unreadable = []
+    for path in files:
+        data = _read_json(path)
+        if data is None:
+            unreadable.append(path)
+            continue
+        package, reason = _normalize_one(data)
+        if package is None:
+            if reason == "already a package":
+                unchanged += 1
+            else:
+                skipped.append({"path": path, "reason": reason})
+            continue
+        before = hu.canonical_hash_from_json_data(data)
+        after = hu.canonical_hash_from_json_data(
+            package["node_groups"][data["name"]])
+        if before != after:
+            skipped.append({"path": path,
+                            "reason": "canonical hash changed; refusing"})
+            continue
+        would_change.append(path)
+        if write:
+            if backup:
+                with open(path, "rb") as src:
+                    write_file_bytes(path + ".bak", src.read())
+            write_json_file(path, package)
+            written.append(path)
+
+    payload = {
+        "files": len(files),
+        "would_change": would_change,
+        "written": written,
+        "unchanged": unchanged,
+        "skipped": skipped,
+        "unreadable": unreadable,
+    }
+    if as_json:
+        print(json.dumps(payload))
+    else:
+        mode = "written" if write else "would change"
+        print(f"normalize: {len(files)} file(s), "
+              f"{len(would_change)} {mode}, {unchanged} already packaged, "
+              f"{len(skipped)} skipped, {len(unreadable)} unreadable")
+        for path in (written if write else would_change):
+            print(f"  [{mode.upper()}] {path}")
+        for item in skipped:
+            print(f"  [SKIP] {item['path']}: {item['reason']}")
+        for path in unreadable:
+            print(f"  [UNREADABLE] {path}")
+    return 0
+
+
 def run_health(folder: str | None, baseline_path: str | None,
                as_json: bool, strict: bool) -> int:
     audit = _load_audit()
@@ -413,7 +524,8 @@ def run_health(folder: str | None, baseline_path: str | None,
               f'conflicts: {len(report["conflicts"])} - '
               f'duplicate buckets: {len(report["duplicates"])} - '
               f'missing files: {len(report["missing_files"])} - '
-              f'external refs: {len(report["external_refs"])}')
+              f'external refs: {len(report["external_refs"])} - '
+              f'name mismatches: {len(report["name_mismatches"])}')
         for u in report["unreadable"]:
             print(f"  [UNREADABLE] {u}")
         for c in report["conflicts"]:
@@ -425,6 +537,9 @@ def run_health(folder: str | None, baseline_path: str | None,
         for e in report["external_refs"]:
             print(f'  [EXTERNAL] {e["name"]} -> '
                   f'{len(e["missing_uuids"])} untracked ref(s)')
+        for m in report.get("name_mismatches", []):
+            print(f'  [RENAME] {m["path"]}: key "{m["key"]}" '
+                  f'!= entry name "{m["name"]}"')
     hard = bool(report["unreadable"] or report["conflicts"])
     return 2 if (strict and hard) else 0
 
@@ -809,11 +924,14 @@ def run_merge(base_side: str, ours_side: str, theirs_side: str,
 
 
 def run_diff(path_a: str, path_b: str, repo: str | None = None,
-             subdir: str = "") -> int:
+             subdir: str = "", as_json: bool = False, mode: str = "all",
+             summary: bool = False) -> int:
     """Print a semantic summary of the changes from *path_a* to *path_b*.
 
     A and B are folders or JSON files; when they do not exist as paths and
     *repo* is given, they are read as git revisions (JSONs under *subdir*).
+    ``mode`` is ``all`` (historical output), ``content`` (hide custom
+    properties and pure moves) or ``custom`` (only custom properties).
     """
     semantic_diff = _load_semantic_diff()
     try:
@@ -825,22 +943,81 @@ def run_diff(path_a: str, path_b: str, repo: str | None = None,
     if not groups_a and not groups_b:
         print("error: no readable group JSONs in the given paths")
         return 2
+
+    entries = []
+    for name in sorted(set(groups_a) | set(groups_b)):
+        if name not in groups_a:
+            entries.append((name, "added", len(groups_b[name].get("nodes", [])),
+                            None))
+            continue
+        if name not in groups_b:
+            entries.append((name, "removed", 0, None))
+            continue
+        result = semantic_diff.compare_groups(groups_a[name], groups_b[name])
+        if result is not None:
+            entries.append((name, "changed", 0, result))
+
+    content_groups = 0
+    custom_only = 0
+    for name, kind, _count, result in entries:
+        if kind in ("added", "removed"):
+            if mode != "custom":
+                content_groups += 1
+            continue
+        content_result = semantic_diff.filter_group_result(result, "content")
+        custom_result = semantic_diff.filter_group_result(result, "custom")
+        if content_result is not None:
+            content_groups += 1
+        if content_result is None and custom_result is not None:
+            custom_only += 1
+
+    summary_data = {
+        "groups": len(entries),
+        "content": content_groups,
+        "custom_only": custom_only,
+        "added": sum(1 for _n, k, _c, _r in entries if k == "added"),
+        "removed": sum(1 for _n, k, _c, _r in entries if k == "removed"),
+    }
+
+    if as_json:
+        payload = {"mode": mode, "summary": summary_data, "groups": {}}
+        for name, kind, count, result in entries:
+            if kind in ("added", "removed"):
+                if mode == "custom":
+                    continue
+                payload["groups"][name] = {"kind": kind, "nodes": count}
+                continue
+            filtered = semantic_diff.filter_group_result(result, mode)
+            if filtered is not None:
+                payload["groups"][name] = filtered
+        print(json.dumps(payload))
+        return 0
+
     label_a = path_a if os.path.exists(path_a) else "%s:%s" % (repo, path_a)
     label_b = path_b if os.path.exists(path_b) else "%s:%s" % (repo, path_b)
     print("Semantic diff: %s -> %s" % (label_a, label_b))
+    if summary:
+        print("Summary: %d group(s) changed - content: %d, custom-only: %d, "
+              "added: %d, removed: %d" % (
+                  summary_data["groups"], summary_data["content"],
+                  summary_data["custom_only"], summary_data["added"],
+                  summary_data["removed"]))
     lines = []
-    for name in sorted(set(groups_a) | set(groups_b)):
-        if name not in groups_a:
-            lines.append("== %s: NEW GROUP (%d nodes)"
-                         % (name, len(groups_b[name].get("nodes", []))))
+    for name, kind, count, result in entries:
+        if kind == "added":
+            if mode == "custom":
+                continue
+            lines.append("== %s: NEW GROUP (%d nodes)" % (name, count))
             continue
-        if name not in groups_b:
+        if kind == "removed":
+            if mode == "custom":
+                continue
             lines.append("== %s: REMOVED GROUP" % name)
             continue
-        result = semantic_diff.compare_groups(groups_a[name], groups_b[name])
-        if result is None:
+        filtered = semantic_diff.filter_group_result(result, mode)
+        if filtered is None:
             continue
-        lines += semantic_diff.format_group_report(name, result)
+        lines += semantic_diff.format_group_report(name, filtered)
     if not lines:
         lines.append("No semantic changes.")
     for line in lines:
@@ -1453,6 +1630,14 @@ def main(argv=None) -> int:
                     help="report groups with identical logic (content hash)")
     ap.add_argument("--health", action="store_true",
                     help="consolidated JSON-side health report")
+    ap.add_argument("--normalize", action="store_true",
+                    help="wrap standalone group JSONs in the package shape "
+                         "(dry-run unless --write)")
+    ap.add_argument("--write", action="store_true",
+                    help="with --normalize: actually write the files")
+    ap.add_argument("--no-backup", action="store_true",
+                    help="with --normalize --write: do not create .json.bak "
+                         "copies")
     ap.add_argument("--cross", nargs="+", metavar="PATH",
                     help="compare two or more projects (folders of JSONs "
                          "or JSON files) by content hash: shared logic and "
@@ -1469,6 +1654,13 @@ def main(argv=None) -> int:
                     help="readable summary of what changed between two JSON "
                          "versions (folders, files, or git revisions with "
                          "--repo; ignores layout-only properties)")
+    ap.add_argument("--content", action="store_true",
+                    help="with --diff: only recipe content (hide custom "
+                         "properties and pure layout moves)")
+    ap.add_argument("--custom", action="store_true",
+                    help="with --diff: only custom-property changes")
+    ap.add_argument("--summary", action="store_true",
+                    help="with --diff: print a content/custom-only summary")
     ap.add_argument("--merge", nargs=3, metavar=("BASE", "OURS", "THEIRS"),
                     help="3-way merge preview of node group values and "
                          "material/world embedded trees (folders, files or "
@@ -1526,8 +1718,13 @@ def main(argv=None) -> int:
                          args.repo, args.subdir or "", args.json, args.strict)
 
     if args.diff:
+        if args.content and args.custom:
+            ap.error("--content and --custom are mutually exclusive")
+        mode = "content" if args.content else ("custom" if args.custom else "all")
         return run_diff(args.diff[0], args.diff[1], args.repo,
-                        args.subdir or "")
+                        args.subdir or "", args.json, mode, args.summary)
+    if args.content or args.custom or args.summary:
+        ap.error("--content/--custom/--summary require --diff")
 
     if args.cross_version:
         return run_cross_version(args.cross_version[0],
@@ -1575,6 +1772,13 @@ def main(argv=None) -> int:
         if not args.target:
             ap.error("--duplicates requires a target folder")
         return run_duplicates(args.target, args.json)
+    if args.normalize:
+        if not args.target:
+            ap.error("--normalize requires a target folder/file")
+        return run_normalize(args.target, args.write, not args.no_backup,
+                             args.json)
+    if args.write or args.no_backup:
+        ap.error("--write/--no-backup require --normalize")
     if args.health:
         return run_health(args.target, args.baseline, args.json, args.strict)
     if args.cross:

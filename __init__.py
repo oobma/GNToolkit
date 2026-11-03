@@ -27,7 +27,7 @@ from .sync_manager import sync_manager, SyncStatus
 bl_info = {
     "name": "GNToolkit",
     "author": "oobma",
-    "version": (0, 4, 4),
+    "version": (0, 4, 5),
     "blender": (4, 2, 0),
     "location": "Node Editor > Sidebar > GNToolkit",
     "description": "Version control with semantics for Blender node trees.",
@@ -124,11 +124,42 @@ def _schedule_json_check():
 
 
 @bpy.app.handlers.persistent
-def _on_save_post(scene):
-    """Save sync metadata when the .blend file is saved."""
+def _on_save_pre(filepath, scene=None):
+    """Refresh the in-.blend metadata fallback before the file is written.
+
+    The text block must be part of the saved .blend, and writing it in
+    ``save_post`` left the freshly saved file marked as modified.  Save
+    As passes the NEW path here, while ``bpy.data.filepath`` may still
+    hold the old one, so relative JSON paths are resolved against
+    ``filepath``.
+    """
     try:
-        sync_manager._relativize_json_paths()
-        sync_manager.save()
+        sync_manager._relativize_json_paths(filepath)
+        from .constants import SIDECAR_TEXT_BLOCK_NAME
+        from .sync_metadata import write_text_block
+        if sync_manager.metadata.get("tracked_groups"):
+            write_text_block(sync_manager.metadata)
+        else:
+            stale = bpy.data.texts.get(SIDECAR_TEXT_BLOCK_NAME)
+            if stale is not None:
+                bpy.data.texts.remove(stale)
+    except Exception:
+        pass
+
+
+@bpy.app.handlers.persistent
+def _on_save_post(scene):
+    """Save the sidecar when the .blend file is saved.
+
+    ``force`` covers Save As: the metadata may not be dirty, but the new
+    .blend has no sidecar yet and must get one (otherwise the saved copy
+    opens as untracked).
+    """
+    try:
+        from .constants import SIDECAR_EXTENSION
+        force = bool(bpy.data.filepath) and not os.path.isfile(
+            bpy.data.filepath + SIDECAR_EXTENSION)
+        sync_manager.save(force=force)
         sync_manager.clear_pending_save()
     except Exception:
         pass
@@ -201,6 +232,7 @@ def register():
     start_board_history_pump()
 
     bpy.app.handlers.load_post.append(_on_load_post)
+    bpy.app.handlers.save_pre.append(_on_save_pre)
     bpy.app.handlers.save_post.append(_on_save_post)
     bpy.app.handlers.undo_post.append(_on_undo_post)
 
@@ -232,6 +264,8 @@ def unregister():
 
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
+    if _on_save_pre in bpy.app.handlers.save_pre:
+        bpy.app.handlers.save_pre.remove(_on_save_pre)
     if _on_save_post in bpy.app.handlers.save_post:
         bpy.app.handlers.save_post.remove(_on_save_post)
     if _on_undo_post in bpy.app.handlers.undo_post:

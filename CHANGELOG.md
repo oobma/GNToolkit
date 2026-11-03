@@ -2,10 +2,25 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [0.4.5] - 2026-11-03
 
 ### Fixed
 
+- **Renaming a tracked entry no longer leaves the package key stale.**
+  Save moves the package key from the old name to the new one, updates
+  the metadata and repairs a package left inconsistent by an earlier
+  rename. A collision or an external JSON edit still blocks the write;
+  consumers that still reference the old name are counted in the Save
+  report (their JSON is not rewritten automatically).
+- **Save As writes the sidecar at the new path.** A saved copy no longer
+  opens as untracked just because the metadata was already clean.
+- **Loading or saving no longer marks the .blend as modified.** The
+  in-.blend metadata fallback is written in `save_pre` (part of the
+  save) instead of after load/save, which used to leave the dirty flag
+  on without a user edit.
+- **Stage + Commit in the same action.** Stage writes the real index
+  before returning, so the immediate commit no longer reports "Nothing
+  staged" while the queued stage job is still pending.
 - **Folder-tracked entries stay by reference.** A group tracked from a
   per-group folder whose JSON carries no dependency copies is measured
   without its external dependencies. Tracking, status, Save, Save All,
@@ -31,6 +46,34 @@ All notable changes to this project are documented in this file.
   worlds follow the same policy.
 - **Docs:** the user guide and JSON format describe the reference/embed
   policies and the branch-over-an-external-library workflow.
+- **Pre-import backup (opt-in).** `import_package(...,
+  backup_dir=...)` and `import_node_tree_recursive(...,
+  backup_dir=...)` write a restorable
+  `<name>.pre-import.json.bak` before overwriting an existing group. A
+  failed backup aborts that group instead of overwriting it. The batch
+  import dialog has the same option (off by default).
+- **Detach tracking metadata.** A Track-panel action removes the
+  sidecar (kept as `.gntsync.bak`), the metadata text block and the
+  `gnt_sync_id` labels from a copied .blend; JSON files are untouched.
+- **Orphan UUIDs are relabeled by Track from folder.** A copied .blend
+  whose trees still carry a label but cannot see the sidecar is tracked
+  again with a new label instead of being silently skipped. A sidecar
+  that exists but cannot be read aborts the operation to avoid
+  duplicates.
+- **Structured import receipt.** `import_package` now also returns
+  `seconds`, `warnings`, `issues` and `records` (level/message) without
+  removing the existing counters.
+- **Diff filters.** `gnt_check --diff` accepts `--content` (hide custom
+  properties and pure layout moves), `--custom` (only custom
+  properties), `--summary` and `--json`; the default output is
+  unchanged.
+- **`gnt_check --normalize`.** Explicit one-time wrapping of standalone
+  group JSONs into the package shape (`--write` to apply, `.json.bak`
+  copies by default, no invented `node_uids`).
+- **Downgrade guard.** A sidecar with a newer `hash_version` or
+  `policy_version` than the add-on is never re-stamped; the add-on
+  warns instead. `gnt_check --health` reports entries whose package key
+  no longer matches their internal name.
 
 ## [0.4.4] - 2026-10-31
 

@@ -24,8 +24,8 @@ from .constants import (ADDON_VERSION, EMBEDDED_KINDS,
                         is_trackable_tree_type)
 from .error_tracker import ImportErrorTracker
 from .file_utils import FilenameAllocator, sanitize_filename, write_json_file
-from .importer import (_import_node_tree_gen, import_node_tree_recursive,
-                       merge_derived_groups)
+from .importer import (_import_node_tree_gen, backup_group_tree,
+                       import_node_tree_recursive, merge_derived_groups)
 from .modifier_utils import (
     apply_modifier_bake_meta,
     iter_modifier_sockets,
@@ -642,7 +642,8 @@ def dependency_ordered_names(json_cache: dict) -> list:
 def import_package(filepath: str, *, apply_modifiers: bool = True,
                    overwrite_existing: bool = False, context=None,
                    tracker: ImportErrorTracker | None = None,
-                   group_interface_maps: dict | None = None) -> dict:
+                   group_interface_maps: dict | None = None,
+                   backup_dir: str | None = None) -> dict:
     """Import a package file or a folder export, synchronously.
 
     This is the same recipe the batch-import modal runs, minus the UI:
@@ -657,10 +658,15 @@ def import_package(filepath: str, *, apply_modifiers: bool = True,
     unreadable input; per-group failures are recorded in the tracker and
     returned in ``failed`` instead of aborting the batch.
 
+    ``backup_dir`` (optional) writes a restorable copy of every existing
+    group before it is rebuilt; a failed backup aborts that group.
+
     Returns a dict with ``ok``, ``groups``, ``imported``, ``skipped``,
     ``failed``, ``embedded_imported``, ``embedded_skipped``,
-    ``modifiers``, ``errors`` and ``coercions``.
+    ``modifiers``, ``errors``, ``coercions``, ``seconds``, ``warnings``,
+    ``issues`` and ``records`` (``{level, message}`` entries).
     """
+    started = time.perf_counter()
     if not os.path.isdir(filepath):
         parent = os.path.dirname(filepath)
         if parent and os.path.isdir(os.path.join(parent, "NodeGroups")):
@@ -670,7 +676,8 @@ def import_package(filepath: str, *, apply_modifiers: bool = True,
         return {"ok": False, "error": "No data found.", "groups": 0,
                 "imported": 0, "skipped": 0, "failed": [],
                 "embedded_imported": 0, "embedded_skipped": 0,
-                "modifiers": 0, "errors": 0, "coercions": 0}
+                "modifiers": 0, "errors": 0, "coercions": 0,
+                "seconds": 0.0, "warnings": 0, "issues": 0, "records": []}
 
     if tracker is None:
         tracker = ImportErrorTracker()
@@ -693,7 +700,8 @@ def import_package(filepath: str, *, apply_modifiers: bool = True,
         try:
             tree = import_node_tree_recursive(
                 json_cache[name], json_cache, maps, context, tracker,
-                overwrite_existing=overwrite_existing)
+                overwrite_existing=overwrite_existing,
+                backup_dir=backup_dir)
         except Exception as exc:
             traceback.print_exc()
             tracker.record(f"Group '{name}': import failed: {exc}",
@@ -737,6 +745,11 @@ def import_package(filepath: str, *, apply_modifiers: bool = True,
         "modifiers": len(mod_tasks),
         "errors": tracker.error_count,
         "coercions": coercion_count(),
+        "seconds": round(time.perf_counter() - started, 3),
+        "warnings": tracker.warn_count,
+        "issues": tracker.issue_count,
+        "records": [{"level": level, "message": message}
+                    for level, message in tracker.records],
     }
 
 
@@ -767,6 +780,23 @@ class GN_OT_ImportBatchJSON(bpy.types.Operator, ImportHelper):
         default=False,
     )
 
+    backup_before_overwrite: BoolProperty(
+        name="Back up before overwriting",
+        description="Write a restorable .pre-import.json.bak copy of each "
+                    "existing group before rebuilding it. The import of a "
+                    "group is skipped if its backup cannot be written",
+        default=False,
+    )
+
+    backup_folder: StringProperty(
+        name="Backup folder",
+        description="Folder for the pre-import backups (// is relative to "
+                    "the saved .blend)",
+        subtype='DIR_PATH',
+        default="//.gnt_backups",
+    )
+
+    _from_ui = False
     _timer = None
     json_cache = {}
     group_interface_maps = {}
@@ -786,9 +816,38 @@ class GN_OT_ImportBatchJSON(bpy.types.Operator, ImportHelper):
     _embedded_total = 0
     _start_time: float = 0.0
 
+    def invoke(self, context, event):
+        """UI path: the file browser + the modal progress loop."""
+        self._from_ui = True
+        return ImportHelper.invoke(self, context, event)
+
+    def _should_run_modal(self, context) -> bool:
+        """True only for a UI invocation with a window.
+
+        A script calling ``bpy.ops.gn.import_batch_json(filepath=...)`` uses
+        EXEC_DEFAULT: it must get the synchronous path (and a structured
+        result through ``import_package``) instead of a RUNNING_MODAL that
+        waits for buttons nobody is pressing.
+        """
+        return (self._from_ui and not bpy.app.background
+                and getattr(context, "window", None) is not None)
+
     def draw(self, context):
         self.layout.prop(self, "apply_modifiers")
         self.layout.prop(self, "overwrite_existing")
+        self.layout.prop(self, "backup_before_overwrite")
+        if self.backup_before_overwrite:
+            self.layout.prop(self, "backup_folder")
+
+    def _resolve_backup_dir(self) -> str | None:
+        if not self.backup_before_overwrite or not self.overwrite_existing:
+            return None
+        if not bpy.data.filepath:
+            raise RuntimeError(
+                "Save the .blend before using the pre-import backup")
+        folder = (self.backup_folder or "").strip() or "//.gnt_backups"
+        return (bpy.path.abspath(folder)
+                if folder.startswith("//") else folder)
 
     def cancel_modal(self, context):
         if self._timer:
@@ -804,12 +863,14 @@ class GN_OT_ImportBatchJSON(bpy.types.Operator, ImportHelper):
             return {'CANCELLED'}
         self._tracker = ImportErrorTracker()
         try:
+            backup_dir = self._resolve_backup_dir()
             result = import_package(
                 self.filepath,
                 apply_modifiers=self.apply_modifiers,
                 overwrite_existing=self.overwrite_existing,
                 context=context,
                 tracker=self._tracker,
+                backup_dir=backup_dir,
             )
         except Exception as e:
             traceback.print_exc()
@@ -833,7 +894,7 @@ class GN_OT_ImportBatchJSON(bpy.types.Operator, ImportHelper):
         return {'FINISHED'}
 
     def execute(self, context):
-        if bpy.app.background or context.window is None:
+        if not self._should_run_modal(context):
             return self._execute_synchronous(context)
         self._tracker = ImportErrorTracker()
         reset_coercion_count()
@@ -847,6 +908,11 @@ class GN_OT_ImportBatchJSON(bpy.types.Operator, ImportHelper):
         self.group_interface_maps = {}
         mod_data_list = []
         embedded_entries = []
+        try:
+            self._resolved_backup_dir = self._resolve_backup_dir()
+        except Exception as e:
+            self.report({'ERROR'}, str(e))
+            return {'CANCELLED'}
 
         try:
             self.json_cache, mod_data_list, embedded_entries = \
@@ -898,6 +964,15 @@ class GN_OT_ImportBatchJSON(bpy.types.Operator, ImportHelper):
                 self._groups_done += 1
                 self._groups_skipped += 1
                 continue
+            if existing and self._resolved_backup_dir:
+                try:
+                    backup_group_tree(existing, self._resolved_backup_dir)
+                except Exception as exc:
+                    self._groups_done += 1
+                    self._tracker.record(
+                        f"Group '{name}': backup failed: {exc}",
+                        level="ERROR")
+                    continue
             # Rebuilding an existing group replaces its interface sockets,
             # which breaks links from parent groups: snapshot them first so
             # they can be reconnected by name once the import finishes.

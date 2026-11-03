@@ -344,6 +344,7 @@ def health(folder: str | None = None, metadata: dict | None = None,
     report = {
         "files": 0, "groups": 0, "unreadable": [], "conflicts": [],
         "duplicates": [], "missing_files": [], "external_refs": [],
+        "name_mismatches": [],
     }
     if folder:
         records = scan_folder(folder)
@@ -358,6 +359,12 @@ def health(folder: str | None = None, metadata: dict | None = None,
                    "hash": content_hash_from_json_data(r["data"])}
                   for r in good]
         report["duplicates"] = duplicates_from_records(hashed)
+        for r in good:
+            internal = (r["data"].get("name")
+                        if isinstance(r["data"], dict) else None)
+            if internal and internal != r["name"]:
+                report["name_mismatches"].append({
+                    "path": r["path"], "key": r["name"], "name": internal})
     if metadata is not None:
         report["missing_files"] = missing_json_files(metadata,
                                                      metadata_dir or "")

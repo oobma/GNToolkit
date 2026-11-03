@@ -34,10 +34,10 @@ def check(name, condition, detail=""):
         print(f"[FAIL] {name} {detail}")
 
 
-def run_diff(a_path, b_path):
+def run_diff(a_path, b_path, *extra):
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
-        code = gnt_check.main(["--diff", a_path, b_path])
+        code = gnt_check.main(["--diff", a_path, b_path] + list(extra))
     return code, out.getvalue()
 
 
@@ -252,6 +252,42 @@ report_owner = "\n".join(
 check("10e: embedded owner custom property change reported",
       "owner custom 'sp_version' = \"1\" -> \"2\"" in report_owner,
       report_owner)
+
+path_tree_old = os.path.join(work, "tree_old.json")
+path_tree_new = os.path.join(work, "tree_new.json")
+for path, group in ((path_tree_old, tree_old), (path_tree_new, tree_new)):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(group, f)
+
+code_c, out_c = run_diff(path_a, path_b, "--content")
+check("11a: --content keeps the recipe changes",
+      code_c == 0 and "Demo Id" in out_c and "Custom properties" not in out_c,
+      out_c)
+code_cm, out_cm = run_diff(path_tree_old, path_tree_new, "--content")
+check("11b: --content hides a custom-only change",
+      code_cm == 0 and "No semantic changes." in out_cm, out_cm)
+
+code_cu, out_cu = run_diff(path_tree_old, path_tree_new, "--custom")
+check("11c: --custom shows the custom change",
+      code_cu == 0 and "Custom properties (1)" in out_cu
+      and "sp_version" in out_cu, out_cu)
+
+code_s, out_s = run_diff(path_tree_old, path_tree_new, "--summary")
+check("11d: --summary counts content and custom-only",
+      code_s == 0 and "custom-only: 1" in out_s
+      and "content: 0" in out_s, out_s)
+
+code_j, out_j = run_diff(path_a, path_b, "--json")
+payload = json.loads(out_j)
+check("11e: --json emits a parseable payload",
+      code_j == 0 and payload.get("mode") == "all"
+      and "G" in payload.get("groups", {}), out_j[:200])
+
+code_jc, out_jc = run_diff(path_tree_old, path_tree_new, "--content", "--json")
+payload_c = json.loads(out_jc)
+check("11f: --content --json filters the groups",
+      code_jc == 0 and payload_c.get("mode") == "content"
+      and payload_c.get("groups") == {}, out_jc[:200])
 
 if shutil.which("git") is None:
     print("[SKIP] git not available; revision mode not tested")

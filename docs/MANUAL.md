@@ -74,6 +74,13 @@ every group, material and world found against its own file.
 
 - Dependency edges are recorded.
 - Already-tracked entries are skipped.
+- A copied `.blend` may still carry tracking labels without the sidecar:
+  those **orphan labels are relabeled** and tracked again. If a sidecar
+  exists but cannot be read, the operation stops instead of creating
+  duplicates.
+- **Detach tracking metadata...** (same panel) removes the sidecar (kept
+  as `.gntsync.bak`), the in-file metadata note and the tracking labels,
+  leaving the JSON files untouched: use it for a clean handoff copy.
 - This is the right action for a folder export. **Track from Existing
   JSON** accepts a single `.json` file, not a folder.
 
@@ -137,6 +144,13 @@ choice. Unmarked entries are left untouched.
 The add-on writes atomically and keeps backups for mass operations (last
 five snapshots under `backups/` next to the `.blend`).
 
+If the entry was renamed in the `.blend`, Save moves its key in the
+package too and repairs a package left inconsistent by an earlier
+rename. A collision or an external JSON edit still blocks the write.
+Consumers that still reference the old name are counted in the report;
+their JSON is not rewritten automatically (save or pull them, or use the
+rename notes from `gnt_check --health`).
+
 ### Pull from JSON
 
 **Pull from JSON (N)** brings the JSON into the `.blend`. The pull
@@ -182,6 +196,10 @@ modifier setups, materials and worlds.
 - **Update existing groups** (off by default) rebuilds entries that
   already exist in the file; unchecked, existing entries are left
   untouched.
+- **Back up before overwriting** (off by default) writes a restorable
+  `.pre-import.json.bak` copy of each existing group before rebuilding
+  it. The backup folder defaults to `//.gnt_backups`. If a backup cannot
+  be written, that group is not overwritten.
 - **Apply Modifiers** (on by default) attaches stored modifier setups to
   existing objects with matching names.
 
@@ -424,6 +442,16 @@ GNToolkit versions node logic, not scene data:
   compositor groups are covered there.
 - Library-linked entries can be exported but never pulled back; make them
   local first.
+- Renaming a tracked entry updates its own package key; references held
+  by other entries are reported but not rewritten automatically. Save or
+  pull those consumers, or use the rename notes from
+  `gnt_check --health`.
+- The optional pre-import backup covers node groups (the group's JSON),
+  not objects, meshes or the whole `.blend`; it is not a replacement for
+  `undo_push` or a file backup.
+- A sidecar written by a newer add-on is preserved and reported, not
+  re-stamped. Upgrade all machines before opening the project with an
+  older version.
 
 ## Troubleshooting
 

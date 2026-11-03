@@ -447,6 +447,14 @@ def _picker_item_icon(name: str, default: str) -> str:
 
 def _draw_sync_alerts(layout, context) -> None:
     """Top-of-panel safety notices (pending save, failed imports)."""
+    if getattr(sync_manager, "metadata_too_new", False):
+        box = layout.box()
+        box.label(text="Project tracked by a newer GNToolkit",
+                  icon='ERROR')
+        box.label(text=sync_manager.metadata_notice or
+                       "Upgrade the add-on before saving.",
+                  icon='INFO')
+
     if sync_manager.has_pending_save():
         box = layout.box()
         box.label(text="Rebuild applied - save the .blend to persist (Ctrl+S)",
@@ -973,6 +981,8 @@ class GN_PT_TrackPanel(bpy.types.Panel):
             stop.sync_uuid = entry["uid"]
         layout.operator("gn.sync_unlink_all", text="Stop tracking all...",
                         icon='X')
+        layout.operator("gn.sync_detach_metadata",
+                        text="Detach tracking metadata...", icon='X')
         layout.label(text="Tracking writes the JSON and metadata; "
                           "Save writes later changes.", icon='INFO')
 

@@ -13,7 +13,7 @@ plus the Shader Editor's materials and worlds, are supported.
 ![pure tests](https://github.com/oobma/GNToolkit/actions/workflows/pure-tests.yml/badge.svg)
 
 <sub>The latest release is
-[v0.4.4](https://github.com/oobma/GNToolkit/releases).</sub>
+[v0.4.5](https://github.com/oobma/GNToolkit/releases).</sub>
 
 ![The GNToolkit sidebar in Blender's Node Editor - Sync, Track, Explore,
 Git and Advanced](docs/images/sync-panel.png)
@@ -112,12 +112,17 @@ saved automatically with the project.
   filters, dependency-first rebuild, **Track from folder...**, selective
   import with a plan preview (existing entries are never overwritten), and
   NODES modifier setups attached to objects by name.
+- **Safe handoff.** Optional pre-import backups, **Detach tracking
+  metadata...** for a clean copy, orphan tracking labels relabeled when a
+  copied `.blend` is tracked again, and rename-safe saves that keep the
+  package key, metadata and internal name together.
 - **Materials, worlds and the scene compositor.** Owner-aware entries
   with per-entry status, save, pull, conflict and merge; curated owner
   settings and custom properties travel with the tree. Object material
   slots are not versioned.
 - **Git collaboration inside Blender.** Stage the tracked JSONs one file
-  at a time (real Git index), commit exactly what is staged, sync with
+  at a time (real Git index, written before the button returns), commit
+  exactly what is staged, sync with
   the built-in Git panel, and let a diverged branch merge the tracked
   files per item into a real two-parent merge commit. Credentials and
   engine details: [GIT_COLLAB.md](docs/GIT_COLLAB.md).

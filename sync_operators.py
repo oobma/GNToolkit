@@ -16,6 +16,7 @@ from bpy_extras.io_utils import ExportHelper, ImportHelper
 
 from .constants import (ADDON_VERSION, DERIVED_POLICY_EMBED,
                         DERIVED_POLICY_REFERENCE, EMBEDDED_KINDS,
+                        SIDECAR_EXTENSION, SIDECAR_TEXT_BLOCK_NAME,
                         is_graph_tree_name, is_group_node_bl_idname,
                         is_trackable_tree_type, resolve_derived_policy)
 from .serializer import (collect_derived_untracked, entry_derived,
@@ -646,13 +647,16 @@ class GN_OT_SyncExport(bpy.types.Operator):
             sync_manager.save()
             _refresh_after_sync_change(context)
             note = _untracked_deps_note()
+            rename = sync_manager.take_rename_notice()
+            if rename:
+                note = (note + " " + rename).strip()
             if note:
-                self.report({'WARNING'}, "Saved to JSON" + note)
+                self.report({'WARNING'}, "Saved to JSON - " + note)
             else:
                 self.report({'INFO'}, "Saved to JSON")
             return {'FINISHED'}
         else:
-            self.report({'ERROR'},
+            self.report({'ERROR'}, sync_manager.last_export_error or
                         "Save blocked - the JSON was modified externally. "
                         "Pull first or resolve the conflict.")
             return {'CANCELLED'}
@@ -809,6 +813,7 @@ class GN_OT_SyncSaveStaged(bpy.types.Operator):
         _collect_commit_suggestion()
         saved = blocked = errors = 0
         first_error = ""
+        rename_notes = []
         for uid in sorted(staged):
             status = sync_manager.check_status(uid)
             force = status in (SyncStatus.JSON_MODIFIED, SyncStatus.CONFLICT)
@@ -818,24 +823,33 @@ class GN_OT_SyncSaveStaged(bpy.types.Operator):
                 errors += 1
                 first_error = first_error or str(exc)
                 continue
+            notice = sync_manager.take_rename_notice()
+            if notice:
+                rename_notes.append(notice)
             if ok:
                 sync_manager.unstage_change(uid)
                 saved += 1
             else:
                 blocked += 1
+                first_error = first_error or sync_manager.last_export_error
         sync_manager.save()
         _refresh_after_sync_change(context)
         msg = f"Saved {saved} group(s) to JSON"
         if blocked:
-            msg += f", {blocked} blocked (JSON modified externally)"
+            msg += f", {blocked} blocked"
         if errors:
             msg += f", {errors} failed (unwritable)"
         if first_error:
             msg += f" - {first_error}"
         note = _untracked_deps_note()
+        if rename_notes:
+            note += " " + " ".join(rename_notes[:2])
+            if len(rename_notes) > 2:
+                note += " ..."
         if note:
             msg += note
-        level = 'WARNING' if (blocked or errors) else 'INFO'
+        level = ('WARNING' if (blocked or errors or rename_notes)
+                 else 'INFO')
         self.report({level}, msg)
         return {'FINISHED'}
 
@@ -1625,9 +1639,14 @@ def _git_stage_submit(op, action: str) -> bool:
         op.report({'INFO'}, "Nothing to stage" if action == "stage"
                   else "Nothing to unstage")
         return False
-    git_submit("stage", repo=repo, action=action, rel_paths=rels)
-    op.report({'INFO'}, "Git: %s %d file(s)..."
-              % ("staging" if action == "stage" else "unstaging", len(rels)))
+    from .git_integration import stage_now
+    ok, detail = stage_now(repo, action, rels)
+    if not ok:
+        op.report({'ERROR'}, "Git %s failed: %s"
+                  % ("stage" if action == "stage" else "unstage", detail))
+        return False
+    op.report({'INFO'}, "Git: %s %d file(s)"
+              % ("staged" if action == "stage" else "unstaged", len(rels)))
     return True
 
 
@@ -2147,6 +2166,22 @@ class GN_OT_SyncLinkFolder(bpy.types.Operator, ImportHelper):
             self.report({'ERROR'}, f"No JSON files found in '{scan_dir}'")
             return {'CANCELLED'}
 
+        # A sidecar that exists but cannot be read must NOT be treated as
+        # "no metadata": re-tracking would duplicate every entry.  Refuse
+        # and let the user repair/remove the sidecar explicitly.
+        if (bpy.data.filepath
+                and not sync_manager.metadata.get("tracked_groups")):
+            sidecar = bpy.data.filepath + SIDECAR_EXTENSION
+            if os.path.isfile(sidecar):
+                side_data = read_json_tolerant(sidecar)
+                if not (isinstance(side_data, dict)
+                        and isinstance(side_data.get("tracked_groups"), dict)):
+                    self.report(
+                        {'ERROR'},
+                        "A sidecar exists but cannot be read; repair or "
+                        "remove it before re-tracking")
+                    return {'CANCELLED'}
+
         if not sync_manager.metadata.get("tracked_groups"):
             sync_manager.metadata = _empty_metadata()
 
@@ -2155,6 +2190,7 @@ class GN_OT_SyncLinkFolder(bpy.types.Operator, ImportHelper):
         skipped = 0
         errors = 0
         linked_skipped = 0
+        relabeled = 0
         for fp in files:
             data = read_json_tolerant(fp)
             if data is None:
@@ -2189,9 +2225,20 @@ class GN_OT_SyncLinkFolder(bpy.types.Operator, ImportHelper):
                     linked_skipped += 1
                     skipped += 1
                     continue
-                if get_uuid_from_tree(tree) or find_uuid_for_tree(tree, sync_manager.metadata):
+                current_uid = get_uuid_from_tree(tree)
+                tracked = sync_manager.metadata.get("tracked_groups", {})
+                if current_uid and current_uid in tracked:
                     skipped += 1
                     continue
+                if any(info.get("blend_name") == gname
+                       for info in tracked.values()):
+                    # Tracked by name with a different/missing UUID:
+                    # do not create a duplicate entry.
+                    skipped += 1
+                    continue
+                if current_uid:
+                    # Orphan label from a copied .blend: relabel and track.
+                    relabeled += 1
 
                 uid = generate_uuid()
                 blend_hash = canonical_hash_from_tree(tree, derived=False)
@@ -2255,9 +2302,18 @@ class GN_OT_SyncLinkFolder(bpy.types.Operator, ImportHelper):
                         linked_skipped += 1
                         skipped += 1
                         continue
-                    if owner.get(SYNC_UUID_PROP):
+                    current_uid = owner.get(SYNC_UUID_PROP)
+                    tracked = sync_manager.metadata.get("tracked_groups", {})
+                    if current_uid and current_uid in tracked:
                         skipped += 1
                         continue
+                    if any(info.get("kind", "group") == kind
+                           and info.get("blend_name") == ename
+                           for info in tracked.values()):
+                        skipped += 1
+                        continue
+                    if current_uid:
+                        relabeled += 1
                     uid = generate_uuid()
                     blend_hash = canonical_hash_from_embedded(owner, kind,
                                                               derived=False)
@@ -2305,11 +2361,82 @@ class GN_OT_SyncLinkFolder(bpy.types.Operator, ImportHelper):
                f"{skipped} skipped (already tracked or not in .blend)")
         if embedded_linked:
             msg += f", {embedded_linked} material/world(s)"
+        if relabeled:
+            msg += f", {relabeled} orphan UUID(s) relabeled"
         if linked_skipped:
             msg += f", {linked_skipped} library-linked (make them local to track)"
         if errors:
             msg += f", {errors} unreadable file(s)"
         self.report({'INFO'}, msg)
+        return {'FINISHED'}
+
+
+# ---------------------------------------------------------------------------
+# Operator: detach all tracking metadata from a copied .blend
+# ---------------------------------------------------------------------------
+
+class GN_OT_SyncDetachMetadata(bpy.types.Operator):
+    bl_idname = "gn.sync_detach_metadata"
+    bl_label = "Detach Tracking Metadata"
+    bl_description = ("Remove the sidecar, the in-.blend metadata note and the "
+                      "gnt_sync_id labels from this .blend (for a clean copy); "
+                      "JSON files are not touched")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self, width=520)
+
+    def draw(self, context):
+        layout = self.layout
+        layout.label(text="Detach tracking from this .blend?", icon='ERROR')
+        layout.label(text="The sidecar is kept as .gntsync.bak.")
+        layout.label(text="The metadata text block and gnt_sync_id labels "
+                          "are removed.")
+        layout.label(text="JSON files are NOT touched; save the .blend after.",
+                     icon='INFO')
+
+    def execute(self, context):
+        if not bpy.data.filepath:
+            self.report({'ERROR'}, "Save the .blend before detaching tracking")
+            return {'CANCELLED'}
+        sidecar = bpy.data.filepath + SIDECAR_EXTENSION
+        if os.path.isfile(sidecar):
+            try:
+                os.replace(sidecar, sidecar + ".bak")
+            except OSError as exc:
+                self.report({'ERROR'}, f"Could not move the sidecar: {exc}")
+                return {'CANCELLED'}
+
+        text = bpy.data.texts.get(SIDECAR_TEXT_BLOCK_NAME)
+        if text is not None:
+            bpy.data.texts.remove(text)
+
+        removed = 0
+        skipped = 0
+        for coll in (bpy.data.node_groups, bpy.data.materials, bpy.data.worlds):
+            for owner in coll:
+                if getattr(owner, "library", None) is not None:
+                    continue
+                if owner.get(SYNC_UUID_PROP):
+                    try:
+                        del owner[SYNC_UUID_PROP]
+                        removed += 1
+                    except (TypeError, AttributeError, RuntimeError):
+                        skipped += 1
+
+        sync_manager.metadata = _empty_metadata()
+        sync_manager._status_cache.clear()
+        sync_manager._staged.clear()
+        sync_manager._untracked_deps_cache = None
+        sync_manager.load_report.clear()
+        sync_manager._dirty = False
+        _refresh_after_sync_change(context)
+        msg = (f"Detached tracking metadata ({removed} label(s) removed); "
+               "JSON files untouched - save the .blend to persist")
+        if skipped:
+            self.report({'WARNING'}, msg + f"; {skipped} label(s) could not be removed")
+        else:
+            self.report({'INFO'}, msg)
         return {'FINISHED'}
 
 
@@ -2359,6 +2486,10 @@ class GN_OT_SyncExportAll(bpy.types.Operator):
             context.window_manager.progress_end()
             _refresh_after_sync_change(context)
             note = _untracked_deps_note()
+            rename = result.get("rename_notes") or []
+            if rename:
+                note += (" Renamed: " + ", ".join(rename[:3])
+                         + ("..." if len(rename) > 3 else ""))
             self.report({'WARNING' if note else 'INFO'},
                         f"Saved {result['exported']} groups, "
                         f"skipped {result['skipped']}, "
@@ -2410,6 +2541,10 @@ class GN_OT_SyncExportModified(bpy.types.Operator):
             context.window_manager.progress_end()
             _refresh_after_sync_change(context)
             note = _untracked_deps_note()
+            rename = result.get("rename_notes") or []
+            if rename:
+                note += (" Renamed: " + ", ".join(rename[:3])
+                         + ("..." if len(rename) > 3 else ""))
             self.report({'WARNING' if note else 'INFO'},
                         f"Saved {result['exported']} groups, "
                         f"skipped {result['skipped']}, "
@@ -3392,6 +3527,7 @@ classes = (
     GN_OT_SyncTrackDeps,
     GN_OT_SyncLinkAll,
     GN_OT_SyncLinkFolder,
+    GN_OT_SyncDetachMetadata,
     GN_OT_SyncExportAll,
     GN_OT_SyncExportModified,
     GN_OT_SyncImportModified,

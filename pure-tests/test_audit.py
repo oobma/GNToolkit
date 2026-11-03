@@ -113,6 +113,10 @@ with tempfile.TemporaryDirectory(prefix="gnt_audit_") as td:
 
     w("good.json", {"name": "Good", "nodes": [], "links": []})
     w("good2.json", {"name": "Good2", "nodes": [], "links": []})
+    w("stale.json", {"type": "GN_UNIFIED_PACKAGE", "node_groups": {
+        "OldKey": {"name": "NewName", "nodes": [
+            {"name": "Math", "type": "ShaderNodeMath", "properties": {},
+             "inputs": [], "outputs": []}], "links": []}}})
     with open(os.path.join(td, "bad.json"), "w", encoding="utf-8") as f:
         f.write("{not json")
     with open(os.path.join(td, "conflict.json"), "w", encoding="utf-8") as f:
@@ -120,8 +124,8 @@ with tempfile.TemporaryDirectory(prefix="gnt_audit_") as td:
 
     rep = audit.health(td, META2, td)
 
-    check("3: health counts files", rep["files"] == 4, str(rep["files"]))
-    check("3: health counts groups", rep["groups"] == 2, str(rep["groups"]))
+    check("3: health counts files", rep["files"] == 5, str(rep["files"]))
+    check("3: health counts groups", rep["groups"] == 3, str(rep["groups"]))
     check("3: health unreadable", len(rep["unreadable"]) == 1
           and rep["unreadable"][0].endswith("bad.json"))
     check("3: health conflicts", len(rep["conflicts"]) == 1
@@ -135,6 +139,11 @@ with tempfile.TemporaryDirectory(prefix="gnt_audit_") as td:
           len(rep["external_refs"]) == 1
           and rep["external_refs"][0]["name"] == "ExtUser"
           and rep["external_refs"][0]["missing_uuids"] == ["ghost"])
+    check("3: health name mismatch",
+          len(rep["name_mismatches"]) == 1
+          and rep["name_mismatches"][0]["key"] == "OldKey"
+          and rep["name_mismatches"][0]["name"] == "NewName",
+          str(rep.get("name_mismatches")))
     check("3: bpy never imported", "bpy" not in sys.modules)
 
 # ---------------------------------------------------------------------------
