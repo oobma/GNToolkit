@@ -185,8 +185,11 @@ and the public test suite) is in [docs/AUTOMATION.md](docs/AUTOMATION.md).
 Inside Blender, `operators.import_package(...)` and
 `bpy.ops.gn.import_batch_json(filepath=..., 'EXEC_DEFAULT')` import a
 package without the modal, so a headless CI job needs only the installed
-extension. The copyable CI recipe is in
-[docs/CI_TEMPLATE.md](docs/CI_TEMPLATE.md).
+extension. Verify a package round trip in a separate process: re-importing
+individual JSONs in the same session renumbers interfaces, and a folder
+written across two numbering generations imports with a stale-identifier
+warning (links are then matched by socket name). The copyable CI recipe is
+in [docs/CI_TEMPLATE.md](docs/CI_TEMPLATE.md).
 
 ## Contributing
 

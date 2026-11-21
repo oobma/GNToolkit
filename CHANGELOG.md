@@ -2,6 +2,34 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Group-node links survive interface renumbering.** Links into or out of
+  a Group node are resolved by socket **name** (with the occurrence index
+  disambiguating duplicated names) before their serialized identifier.
+  Rebuilding a referenced group recreates its interface from scratch, so
+  an identifier written by a parent JSON from another numbering generation
+  could match a DIFFERENT socket and silently cross-wire the tree (real
+  case: a G3 solver read `UV_Su <- Suv` and computed `D3 = 0`; the
+  canonical hash, which compares links by name, did not see the rewiring
+  because the round-trip check imported the file alone). The identifier is
+  still the fallback for renamed sockets (which keep it). Regression:
+  `tests/test_group_link_ids.py` (16 checks, Blender 5.1/5.2).
+
+### Added
+
+- **Stale package warning.** A package/folder import compares every Group
+  node's socket identifiers with the interface of the referenced entry and
+  reports, before rebuilding, `Group 'X': N socket identifier(s) are not in
+  the interface of 'Y' (...) - the JSON pair is out of sync (re-save the
+  parent)` as a `WARN`. Links resolved by name/position because of stale
+  identifiers are counted in the import report as well, so a mixed-numbering
+  package no longer imports silently. `docs/AUTOMATION.md` documents the
+  cause (writing JSONs and re-importing individual files in the same
+  session) and the recommended export/verify recipe.
+
 ## [0.4.5] - 2026-11-03
 
 ### Fixed

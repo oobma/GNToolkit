@@ -246,6 +246,15 @@ the same counts the modal reports plus `seconds`, `warnings`, `issues`
 and `records` (a list of `{level, message}` entries), so a CI script does
 not need to parse console output.
 
+Group-node links are resolved by socket **name** (with the occurrence
+index disambiguating duplicated names); the interface identifiers are a
+per-generation numbering that every rebuild renumbers. A parent JSON
+exported in a different numbering generation than its child therefore
+still wires correctly, and the import reports the mismatch as a `WARN`
+(`the JSON pair is out of sync (re-save the parent)`). Re-save the parent
+to silence it: a coherent package writes the same identifiers on both
+sides.
+
 Pass `backup_dir=...` to keep a restorable
 `<name>.pre-import.json.bak` of every existing group before it is
 rebuilt. A failed backup aborts that group instead of overwriting it.
@@ -262,6 +271,34 @@ that already exists only with `overwrite_existing=True` (external consumer
 links are saved and restored), raises with `False`, and keeps the
 historical behavior with a `UserWarning` by default. Prefer
 `import_package` for whole packages.
+
+### Round-trip verification without renumbering the JSON
+
+Use a **separate process** (or a fresh copy of the file) to verify a
+package: do not export a batch and re-import individual files in the same
+session between saves. Every rebuild recreates the interface from scratch,
+so a re-import renumbers the sockets; if the batch continues afterwards,
+the files written later carry the new numbering while the earlier files
+keep the old one. The package is then inconsistent across files, and a
+link that used to point at `Socket_15` may resolve to a different output.
+
+Recommended recipe:
+
+```bash
+# 1) export the whole set (writes every JSON, no rebuilds)
+blender --background project.blend --python scripts\export_all_json.py -- --out D:\pkg
+# 2) verify from a clean process / copy
+blender --background --factory-startup --python scripts\import_all_json.py -- --in D:\pkg --out check.blend
+python gnt_check.py D:\pkg\NodeGroups --strict
+```
+
+Import the folder as a whole (`import_package(path)`), never file by file:
+a parent imported without its dependencies cannot materialise its Group
+nodes (they get no sockets), and the dependency order is what lets the
+shared interface map translate parent links. Imports from 0.4.5 onwards
+prefer the socket name over a recycled identifier and warn about stale
+cross-file identifiers instead of wiring silently, but the warning means
+the package should be re-exported or the parent re-saved.
 
 ### Migrating exports from older versions
 
