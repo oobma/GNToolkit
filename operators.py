@@ -25,6 +25,7 @@ from .constants import (ADDON_VERSION, EMBEDDED_KINDS,
 from .error_tracker import ImportErrorTracker
 from .file_utils import FilenameAllocator, sanitize_filename, write_json_file
 from .importer import (_import_node_tree_gen, backup_group_tree,
+                       find_stale_group_references,
                        import_node_tree_recursive, merge_derived_groups)
 from .modifier_utils import (
     apply_modifier_bake_meta,
@@ -597,6 +598,28 @@ def load_package_sources(filepath: str) -> tuple[dict, list, list]:
     return json_cache, mod_data_list, embedded_entries
 
 
+def _report_stale_group_references(json_cache: dict,
+                                   tracker: ImportErrorTracker) -> None:
+    """Warn about parent entries whose Group socket ids do not match the child.
+
+    Group-node socket identifiers mirror the referenced interface; a rebuild
+    renumbers it.  A parent JSON saved against a different numbering
+    generation cannot be translated through the shared interface map, so its
+    links are resolved by name/position.  Surface it instead of wiring
+    silently (the import still succeeds and prefers names).
+    """
+    for stale in find_stale_group_references(json_cache):
+        missing = stale["missing"]
+        sample = ", ".join(missing[:4])
+        if len(missing) > 4:
+            sample += f" (+{len(missing) - 4})"
+        tracker.record(
+            f"Group '{stale['parent']}': {len(missing)} socket identifier(s) "
+            f"are not in the interface of '{stale['child']}' ({sample}) - the "
+            f"JSON pair is out of sync (re-save the parent). Links will be "
+            f"resolved by socket name.", level="WARN")
+
+
 def dependency_ordered_names(json_cache: dict) -> list:
     """Group names ordered so referenced child groups come BEFORE the
     groups that contain them.
@@ -682,6 +705,7 @@ def import_package(filepath: str, *, apply_modifiers: bool = True,
     if tracker is None:
         tracker = ImportErrorTracker()
     reset_coercion_count()
+    _report_stale_group_references(json_cache, tracker)
     maps = group_interface_maps if group_interface_maps is not None else {}
     mod_tasks = list(mod_data_list) if apply_modifiers else []
     imported = 0
@@ -920,6 +944,8 @@ class GN_OT_ImportBatchJSON(bpy.types.Operator, ImportHelper):
         except Exception as e:
             self.report({'ERROR'}, f"Read error: {str(e)}")
             return {'CANCELLED'}
+
+        _report_stale_group_references(self.json_cache, self._tracker)
 
         # Children first: rebuilding a group renumbers its interface
         # identifiers, so parents must be rebuilt after their children have

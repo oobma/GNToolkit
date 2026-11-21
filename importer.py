@@ -1650,17 +1650,96 @@ def _positional_group_socket(node, nodes_data, node_name: str, sid: str,
     return cand
 
 
+def _group_socket_record(nodes_data, node_name: str, sid: str,
+                         is_input: bool):
+    """Return ``(name, occurrence)`` for a serialized Group-node socket.
+
+    ``occurrence`` counts same-named sockets that precede it in the
+    serialized list (the rebuild preserves the interface order), which
+    disambiguates duplicated names.  Returns ``(None, None)`` when the
+    record is missing or the socket has no serialized name.
+    """
+    nd = next((n for n in nodes_data if n.get("name") == node_name), None)
+    if nd is None:
+        return None, None
+    s_list = nd.get("inputs" if is_input else "outputs", [])
+    for idx, s in enumerate(s_list):
+        if s.get("identifier") != sid:
+            continue
+        sname = s.get("name")
+        if not sname:
+            return None, None
+        occurrence = sum(1 for prev in s_list[:idx]
+                         if prev.get("name") == sname)
+        return sname, occurrence
+    return None, None
+
+
+def _resolve_group_link_socket(node, sockets, nodes_data, node_name: str,
+                               raw_sid: str, lookup_sid: str, sname: str | None,
+                               expected_type: str | None, is_input: bool):
+    """Resolve a link endpoint that sits on a Group node.
+
+    Group-node socket identifiers mirror the referenced interface, and a
+    rebuild renumbers that interface from scratch.  A serialized identifier
+    can therefore point at a DIFFERENT socket after a rebuild (Blender
+    recycles the numbering), which silently rewires the link; the interface
+    map only translates ids written in the same numbering generation as the
+    child JSON.  The serialized NAME (plus the occurrence among same-named
+    sockets) is the stable key, so it wins over the identifier — the same
+    rule the importer already applies to Group-node defaults.
+
+    ``raw_sid`` is the identifier stored in the parent JSON (used to locate
+    its socket record); ``lookup_sid`` is the identifier to try after the
+    map translation (used only when the name is not available, e.g. a
+    renamed interface item keeps its identifier).
+
+    Returns ``(socket, id_conflict)``.  ``id_conflict`` is True when the
+    name-based resolution disagrees with the identifier-based one, i.e. the
+    parent's numbering is stale; the caller reports the count.
+    """
+    record_name, occurrence = _group_socket_record(
+        nodes_data, node_name, raw_sid, is_input)
+    if not sname:
+        sname = record_name
+    if sname:
+        cands = [x for x in sockets if x.name == sname]
+        typed = [x for x in cands if expected_type is None
+                 or x.type == expected_type]
+        pick_from = typed or cands
+        if pick_from:
+            idx = 0 if occurrence is None else occurrence
+            sock = (pick_from[idx] if 0 <= idx < len(pick_from)
+                    else pick_from[0])
+            id_sock = None
+            if lookup_sid:
+                id_sock = next((x for x in sockets
+                                if x.identifier == lookup_sid), None)
+            conflict = (id_sock is not None
+                        and id_sock.identifier != sock.identifier)
+            return sock, conflict
+    if lookup_sid:
+        sock = next((x for x in sockets if x.identifier == lookup_sid), None)
+        if sock is not None:
+            return sock, bool(sname and sock.name != sname)
+    return None, False
+
+
 def _wire_links_gen(ng, data: dict, node_map: dict, interface_map: dict,
                     group_interface_maps: dict | None, zone_socket_remap: dict,
                     tracker: ImportErrorTracker, holder: dict,
                     progress_base: float = 0.70, progress_span: float = 0.20):
     """Create all links between nodes in the tree (generator).
 
+    Group-node sockets are resolved by NAME (the interface identifiers are
+    renumbered by every rebuild); see ``_resolve_group_link_socket``.
+
     Yields ``(fraction, message)`` progress tuples roughly every 50
     links so a modal driver can repaint the UI between chunks.
     """
     links_list = data.get("links", [])
     total_links = len(links_list) or 1
+    stale_group_links = 0
     for li, link_data in enumerate(links_list):
         if li % 20 == 0:
             frac = progress_base + progress_span * min(li / total_links, 1.0)
@@ -1676,19 +1755,23 @@ def _wire_links_gen(ng, data: dict, node_map: dict, interface_map: dict,
             )
             continue
 
-        from_id = link_data["from_socket_id"]
+        from_raw_id = link_data["from_socket_id"]
+        from_id = from_raw_id
+        from_serialized_name = link_data.get("from_socket_name")
         from_name = link_data.get("from_socket_name", from_id)
-        to_id = link_data["to_socket_id"]
+        to_raw_id = link_data["to_socket_id"]
+        to_id = to_raw_id
+        to_serialized_name = link_data.get("to_socket_name")
         to_name = link_data.get("to_socket_name", to_id)
 
         from_expected_type = next(
             (s.get("type") for nd in data["nodes"] if nd["name"] == link_data["from_node"]
-             for s in nd.get("outputs", []) if s.get("identifier") == from_id),
+             for s in nd.get("outputs", []) if s.get("identifier") == from_raw_id),
             None,
         )
         to_expected_type = next(
             (s.get("type") for nd in data["nodes"] if nd["name"] == link_data["to_node"]
-             for s in nd.get("inputs", []) if s.get("identifier") == to_id),
+             for s in nd.get("inputs", []) if s.get("identifier") == to_raw_id),
             None,
         )
 
@@ -1699,19 +1782,31 @@ def _wire_links_gen(ng, data: dict, node_map: dict, interface_map: dict,
             from_id = interface_map.get(from_id, from_id)
         elif is_group_node_bl_idname(from_node.bl_idname) and getattr(from_node, "node_tree", None) and group_interface_maps is not None:
             ref_name = from_node.node_tree.name
-            if ref_name in group_interface_maps:
-                from_id = group_interface_maps[ref_name].get(from_id, from_id)
-            else:
-                # Dependency not rebuilt in this pass: its identifiers
-                # are stale. Prefer positional disambiguation (duplicated
-                # socket names would collide on the first name match);
-                # fall back to name-only when that fails.
+            ref_map = group_interface_maps.get(ref_name)
+            mapped = ref_map.get(from_raw_id) if ref_map is not None else None
+            if mapped is not None:
+                from_id = mapped
+            elif ref_map is not None:
+                # The referenced tree was rebuilt in this pass but the
+                # parent JSON predates its numbering: the id cannot be
+                # translated (and a raw id can hit a recycled socket).
+                stale_group_links += 1
+            # Group-node sockets are identified across generations by their
+            # NAME: the interface map only covers ids written in the same
+            # numbering generation as the child JSON.
+            from_sock_pre, id_conflict = _resolve_group_link_socket(
+                from_node, from_node.outputs, data["nodes"],
+                link_data["from_node"], from_raw_id, from_id,
+                from_serialized_name, from_expected_type, is_input=False)
+            if id_conflict:
+                stale_group_links += 1
+            if from_sock_pre is None:
                 from_sock_pre = _positional_group_socket(
                     from_node, data["nodes"], link_data["from_node"],
-                    from_id, is_input=False,
+                    from_raw_id, is_input=False,
                 )
-                if from_sock_pre is None:
-                    from_name_only = True
+            if from_sock_pre is None:
+                from_name_only = True
 
         to_name_only = False
         to_sock_pre = None
@@ -1719,15 +1814,25 @@ def _wire_links_gen(ng, data: dict, node_map: dict, interface_map: dict,
             to_id = interface_map.get(to_id, to_id)
         elif is_group_node_bl_idname(to_node.bl_idname) and getattr(to_node, "node_tree", None) and group_interface_maps is not None:
             ref_name = to_node.node_tree.name
-            if ref_name in group_interface_maps:
-                to_id = group_interface_maps[ref_name].get(to_id, to_id)
-            else:
+            ref_map = group_interface_maps.get(ref_name)
+            mapped = ref_map.get(to_raw_id) if ref_map is not None else None
+            if mapped is not None:
+                to_id = mapped
+            elif ref_map is not None:
+                stale_group_links += 1
+            to_sock_pre, id_conflict = _resolve_group_link_socket(
+                to_node, to_node.inputs, data["nodes"],
+                link_data["to_node"], to_raw_id, to_id,
+                to_serialized_name, to_expected_type, is_input=True)
+            if id_conflict:
+                stale_group_links += 1
+            if to_sock_pre is None:
                 to_sock_pre = _positional_group_socket(
                     to_node, data["nodes"], link_data["to_node"],
-                    to_id, is_input=True,
+                    to_raw_id, is_input=True,
                 )
-                if to_sock_pre is None:
-                    to_name_only = True
+            if to_sock_pre is None:
+                to_name_only = True
 
         # 2. Dynamic Status
         from_is_dynamic = from_node.bl_idname in _VOLATILE_TYPES
@@ -1782,7 +1887,70 @@ def _wire_links_gen(ng, data: dict, node_map: dict, interface_map: dict,
                 level="WARN",
             )
 
+    if stale_group_links:
+        tracker.record(
+            f"{stale_group_links} link(s) to Group nodes were resolved by socket "
+            f"name/position because their serialized identifiers do not match "
+            f"the rebuilt interface (the parent JSON may be out of sync with "
+            f"the referenced group - re-save it)", level="WARN")
+
     yield (progress_base + progress_span, f"links {total_links}/{total_links}")
+
+
+def find_stale_group_references(json_cache: dict) -> list[dict]:
+    """Find parent entries whose Group-node identifiers disagree with the child.
+
+    A coherent package export writes the same identifiers on both sides:
+    the sockets of a Group node mirror the interface of the referenced tree,
+    so a parent exported in the same numbering generation as its child
+    records ids that exist in the child's ``interface_items``.  A rebuild
+    renumbers the interface, so a parent saved against a DIFFERENT
+    generation (for example, re-importing a file in place between two saves)
+    carries ids the child no longer has; importing such a parent can only
+    resolve those links by socket name/position.
+
+    Pure (no ``bpy``): used by the package importers to warn before wiring.
+    Returns a list of ``{"parent", "child", "missing"}`` dicts.
+    """
+    stale = []
+    for parent_name, parent in json_cache.items():
+        if not isinstance(parent, dict):
+            continue
+        for node in parent.get("nodes", []):
+            if not isinstance(node, dict):
+                continue
+            ref = node.get("node_tree_reference")
+            if not ref or ref == parent_name or ref not in json_cache:
+                continue
+            child = json_cache.get(ref)
+            if not isinstance(child, dict):
+                continue
+            items = child.get("interface_items")
+            if not isinstance(items, list):
+                continue
+            known = {"INPUT": set(), "OUTPUT": set()}
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("item_type", "SOCKET") != "SOCKET":
+                    continue
+                direction = item.get("in_out")
+                identifier = item.get("identifier")
+                if direction in known and identifier:
+                    known[direction].add(identifier)
+            missing = []
+            for s in node.get("inputs", []):
+                sid = s.get("identifier") if isinstance(s, dict) else None
+                if sid and sid not in known["INPUT"]:
+                    missing.append(sid)
+            for s in node.get("outputs", []):
+                sid = s.get("identifier") if isinstance(s, dict) else None
+                if sid and sid not in known["OUTPUT"]:
+                    missing.append(sid)
+            if missing:
+                stale.append({"parent": parent_name, "child": ref,
+                              "missing": list(dict.fromkeys(missing))})
+    return stale
 
 
 # ---------------------------------------------------------------------------
