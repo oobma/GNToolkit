@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [0.4.5] - 2026-11-30
 
 ### Fixed
 
@@ -17,23 +17,6 @@ All notable changes to this project are documented in this file.
   because the round-trip check imported the file alone). The identifier is
   still the fallback for renamed sockets (which keep it). Regression:
   `tests/test_group_link_ids.py` (16 checks, Blender 5.1/5.2).
-
-### Added
-
-- **Stale package warning.** A package/folder import compares every Group
-  node's socket identifiers with the interface of the referenced entry and
-  reports, before rebuilding, `Group 'X': N socket identifier(s) are not in
-  the interface of 'Y' (...) - the JSON pair is out of sync (re-save the
-  parent)` as a `WARN`. Links resolved by name/position because of stale
-  identifiers are counted in the import report as well, so a mixed-numbering
-  package no longer imports silently. `docs/AUTOMATION.md` documents the
-  cause (writing JSONs and re-importing individual files in the same
-  session) and the recommended export/verify recipe.
-
-## [0.4.5] - 2026-11-03
-
-### Fixed
-
 - **Renaming a tracked entry no longer leaves the package key stale.**
   Save moves the package key from the old name to the new one, updates
   the metadata and repairs a package left inconsistent by an earlier
@@ -64,6 +47,15 @@ All notable changes to this project are documented in this file.
 
 ### Added
 
+- **Stale package warning.** A package/folder import compares every Group
+  node's socket identifiers with the interface of the referenced entry and
+  reports, before rebuilding, `Group 'X': N socket identifier(s) are not in
+  the interface of 'Y' (...) - the JSON pair is out of sync (re-save the
+  parent)` as a `WARN`. Links whose translated identifier points at a
+  different socket are counted in the import report as well, so a
+  mixed-numbering package no longer imports silently. `docs/AUTOMATION.md`
+  documents the cause (writing JSONs and re-importing individual files in
+  the same session) and the recommended export/verify recipe.
 - **Explicit external-dependency policy per entry.** The sidecar records
   `reference` (the entry stores name references only) or `embed` (local
   untracked dependencies travel as a serialized copy under

@@ -112,7 +112,7 @@ jobs:
         run: |
           curl -fsSL -o gnt.zip https://github.com/oobma/GNToolkit/archive/refs/tags/v0.4.5.zip
           unzip -q gnt.zip
-          mv GNToolkit-0.4.4 gnt
+          mv GNToolkit-0.4.5 gnt
 
       - name: JSON-side status check
         run: python gnt/gnt_check.py NodeGroups --baseline project.blend.gntsync --strict
