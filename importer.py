@@ -1786,19 +1786,18 @@ def _wire_links_gen(ng, data: dict, node_map: dict, interface_map: dict,
             mapped = ref_map.get(from_raw_id) if ref_map is not None else None
             if mapped is not None:
                 from_id = mapped
-            elif ref_map is not None:
-                # The referenced tree was rebuilt in this pass but the
-                # parent JSON predates its numbering: the id cannot be
-                # translated (and a raw id can hit a recycled socket).
-                stale_group_links += 1
             # Group-node sockets are identified across generations by their
             # NAME: the interface map only covers ids written in the same
-            # numbering generation as the child JSON.
+            # numbering generation as the child JSON.  Only a translated id
+            # that still points at a DIFFERENT socket is reported; an id the
+            # map cannot translate is the expected path for a legitimate
+            # rebuild (cross-version imports included) and is covered by the
+            # package-level stale-reference check.
             from_sock_pre, id_conflict = _resolve_group_link_socket(
                 from_node, from_node.outputs, data["nodes"],
                 link_data["from_node"], from_raw_id, from_id,
                 from_serialized_name, from_expected_type, is_input=False)
-            if id_conflict:
+            if id_conflict and mapped is not None:
                 stale_group_links += 1
             if from_sock_pre is None:
                 from_sock_pre = _positional_group_socket(
@@ -1818,13 +1817,11 @@ def _wire_links_gen(ng, data: dict, node_map: dict, interface_map: dict,
             mapped = ref_map.get(to_raw_id) if ref_map is not None else None
             if mapped is not None:
                 to_id = mapped
-            elif ref_map is not None:
-                stale_group_links += 1
             to_sock_pre, id_conflict = _resolve_group_link_socket(
                 to_node, to_node.inputs, data["nodes"],
                 link_data["to_node"], to_raw_id, to_id,
                 to_serialized_name, to_expected_type, is_input=True)
-            if id_conflict:
+            if id_conflict and mapped is not None:
                 stale_group_links += 1
             if to_sock_pre is None:
                 to_sock_pre = _positional_group_socket(
@@ -1890,9 +1887,9 @@ def _wire_links_gen(ng, data: dict, node_map: dict, interface_map: dict,
     if stale_group_links:
         tracker.record(
             f"{stale_group_links} link(s) to Group nodes were resolved by socket "
-            f"name/position because their serialized identifiers do not match "
-            f"the rebuilt interface (the parent JSON may be out of sync with "
-            f"the referenced group - re-save it)", level="WARN")
+            f"name or identifier because their serialized identifiers no longer "
+            f"point at the expected socket (the parent JSON may be out of sync "
+            f"with the referenced group - re-save it)", level="WARN")
 
     yield (progress_base + progress_span, f"links {total_links}/{total_links}")
 
