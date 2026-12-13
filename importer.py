@@ -1408,6 +1408,10 @@ def _apply_default_values_gen(data: dict, node_map: dict, zone_socket_remap: dic
         (lk.get("to_node"), lk.get("to_socket_id"))
         for lk in data.get("links", [])
     }
+    connected_outputs = {
+        (lk.get("from_node"), lk.get("from_socket_id"))
+        for lk in data.get("links", [])
+    }
 
     for node_data in data["nodes"]:
         node_name = node_data.get("name")
@@ -1600,12 +1604,19 @@ def _apply_default_values_gen(data: dict, node_map: dict, zone_socket_remap: dic
                             )
             else:
                 if "default_value" in out_data:
-                    tracker.record(
-                        f"Node '{node.name}': output socket '{sname}' (id={sid}) not found",
-                        level="WARN",
-                    )
-                    _log.debug(f"[DEFAULT_VALUE] Node '{node.name}': output socket '{sname}' "
-                          f"(id={sid}) not found")
+                    raw_sid = out_data.get("identifier")
+                    if (node_name, raw_sid) in connected_outputs:
+                        tracker.record(
+                            f"Node '{node.name}': output socket '{sname}' (id={sid}) not found",
+                            level="WARN",
+                        )
+                        _log.debug(f"[DEFAULT_VALUE] Node '{node.name}': output socket '{sname}' "
+                              f"(id={sid}) not found")
+                    else:
+                        _log.debug(
+                            f"[DEFAULT_VALUE] Node '{node.name}': unlinked output socket "
+                            f"'{sname}' (id={sid}) not found; default not restored"
+                        )
 
     holder["deferred_string_defaults"] = deferred_string_defaults
 
