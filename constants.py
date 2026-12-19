@@ -154,6 +154,12 @@ _VOLATILE_TYPES: frozenset[str] = frozenset({
     # rebuild, so matching by id silently rewires to a neighbouring socket
     # (real 5.1-splash case: Group ID / Rest Position swapped).
     "GeometryNodeBake",
+    # 5.3 Combine List: its Item_N input sockets are generated from the
+    # combine_list_items collection and the ids are NOT compacted when an
+    # item is removed (an exported tree can carry Item_0, Item_4, ...).
+    # A rebuild creates the items from scratch, so the ids differ: match
+    # these sockets by name/type, never by the serialized identifier.
+    "GeometryNodeCombineList",
 })
 
 # Zone input node types (each one pairs with a corresponding output).

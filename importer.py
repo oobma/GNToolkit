@@ -55,6 +55,36 @@ _log = logging.getLogger("GNToolkit.importer")
 # may be called outside the main import flow.
 _WARN = object()
 
+# GeometryNodeCombineList (Blender 5.3): fallback mapping from the serialized
+# socket type to the node's ``data_type`` enum, used only when a dump has no
+# ``properties.data_type``.  The enum calls the float type FLOAT while the
+# socket type is VALUE; every other list-capable type keeps its name.
+_COMBINE_LIST_TYPE_BY_SOCKET: dict[str, str] = {
+    "VALUE": "FLOAT",
+    "INT": "INT",
+    "BOOLEAN": "BOOLEAN",
+    "VECTOR": "VECTOR",
+    "RGBA": "RGBA",
+    "ROTATION": "ROTATION",
+    "MATRIX": "MATRIX",
+    "STRING": "STRING",
+    "MENU": "MENU",
+    "OBJECT": "OBJECT",
+    "IMAGE": "IMAGE",
+    "GEOMETRY": "GEOMETRY",
+    "COLLECTION": "COLLECTION",
+    "TEXTURE": "TEXTURE",
+    "MATERIAL": "MATERIAL",
+    "BUNDLE": "BUNDLE",
+    "CLOSURE": "CLOSURE",
+    "FONT": "FONT",
+    "SCENE": "SCENE",
+    "TEXT": "TEXT",
+    "MASK": "MASK",
+    "SOUND": "SOUND",
+    "INT_VECTOR": "INT_VECTOR",
+}
+
 
 # ---------------------------------------------------------------------------
 # Socket subtype application (Blender 5.1+)
@@ -998,6 +1028,42 @@ def _configure_special_node(new_node, node_data: dict, node_type: str,
             map_dynamic_sockets(node_data, new_node, zone_socket_remap,
                                 new_node.name)
 
+    elif node_type == "GeometryNodeCombineList":
+        # 5.3 node: the "Item_N" input sockets are generated from the
+        # combine_list_items collection and their socket type is driven by
+        # node.data_type.  The identifiers are NOT compacted when an item
+        # is removed (the 627-group SP 0.11.0 export carries Item_0 and
+        # Item_4 on the same node), so the ids are volatile: recreate the
+        # items (data type first) and map the serialized ids by name/type
+        # before defaults and links are applied.
+        coll = getattr(new_node, "combine_list_items", None)
+        items = [inp for inp in node_data.get("inputs", [])
+                 if str(inp.get("identifier", "")).startswith("Item_")]
+        if coll is not None and items:
+            data_type = (node_data.get("properties") or {}).get("data_type")
+            if data_type is None:
+                data_type = _COMBINE_LIST_TYPE_BY_SOCKET.get(items[0].get("type"))
+            if data_type is not None and hasattr(new_node, "data_type"):
+                try:
+                    new_node.data_type = data_type
+                except (TypeError, AttributeError, ValueError, RuntimeError) as exc:
+                    tracker.record(
+                        f"Combine List '{new_node.name}': could not set "
+                        f"data_type '{data_type}': {exc}", level="DEBUG",
+                    )
+            _reset_collection(coll, tracker)
+            for _inp in items:
+                try:
+                    coll.new()
+                except (TypeError, AttributeError, ValueError, RuntimeError) as exc:
+                    tracker.record(
+                        f"Combine List '{new_node.name}': could not create "
+                        f"item socket '{_inp.get('name')}': {exc}", level="DEBUG",
+                    )
+                    break
+            map_dynamic_sockets(node_data, new_node, zone_socket_remap,
+                                new_node.name)
+
     elif node_type == "GeometryNodeBake":
         bake_data = node_data.get("bake_items_data")
         coll = getattr(new_node, "bake_items", None)
@@ -1432,6 +1498,14 @@ def _apply_default_values_gen(data: dict, node_map: dict, zone_socket_remap: dic
         # "socket not found" warnings and the pointless write attempts.
         node_props = node_data.get("properties", {}) if isinstance(node_data.get("properties"), dict) else {}
 
+        # Group-like nodes: their sockets mirror the interface, which can
+        # repeat a name with different types (SP 0.11.0 "Output" inputs).
+        # find_robust_socket filters those candidates by name+type, so the
+        # positional index must count same-name sockets of the same type;
+        # counting every same-named socket made the index overflow the
+        # filtered list and fall back to its FIRST socket.
+        is_group_like = (is_group_node_bl_idname(node.bl_idname)
+                         or node.bl_idname in ("NodeGroupInput", "NodeGroupOutput"))
         name_counts = {}
         for inp_data in node_data.get("inputs", []):
             if not node_socket_is_active(node.bl_idname, node_props,
@@ -1444,8 +1518,10 @@ def _apply_default_values_gen(data: dict, node_map: dict, zone_socket_remap: dic
             sid = inp_data.get("identifier")
             sname = inp_data.get("name")
             serialized_sid = sid
-            nidx = name_counts.get(sname, 0)
-            name_counts[sname] = nidx + 1
+            count_key = ((sname, inp_data.get("type"))
+                         if is_group_like else sname)
+            nidx = name_counts.get(count_key, 0)
+            name_counts[count_key] = nidx + 1
 
             if node.name + "_IN" in zone_socket_remap:
                 remapped = zone_socket_remap[node.name + "_IN"].get(sid)
@@ -1553,8 +1629,10 @@ def _apply_default_values_gen(data: dict, node_map: dict, zone_socket_remap: dic
                 yield prog
             sid = out_data.get("identifier")
             sname = out_data.get("name")
-            oidx = out_name_counts.get(sname, 0)
-            out_name_counts[sname] = oidx + 1
+            out_key = ((sname, out_data.get("type"))
+                       if is_group_like else sname)
+            oidx = out_name_counts.get(out_key, 0)
+            out_name_counts[out_key] = oidx + 1
 
             if node.name + "_OUT" in zone_socket_remap:
                 remapped = zone_socket_remap[node.name + "_OUT"].get(sid)
@@ -1665,10 +1743,17 @@ def _group_socket_record(nodes_data, node_name: str, sid: str,
                          is_input: bool):
     """Return ``(name, occurrence)`` for a serialized Group-node socket.
 
-    ``occurrence`` counts same-named sockets that precede it in the
-    serialized list (the rebuild preserves the interface order), which
-    disambiguates duplicated names.  Returns ``(None, None)`` when the
-    record is missing or the socket has no serialized name.
+    ``occurrence`` counts the same-named sockets OF THE SAME TYPE that
+    precede it in the serialized list: ``_resolve_group_link_socket``
+    filters the candidates by name+type and then indexes that filtered list,
+    so an occurrence counted across every same-named socket overflowed it
+    and fell back to the first socket of the type.  Real case (SP 0.11.0,
+    Blender 5.3): a Group node whose interface has eight INPUT sockets named
+    "Output" of five different types; the VALUE/INT duplicates coalesced onto
+    the first socket of their type and three links replaced earlier ones.
+    The rebuild preserves the interface order within each name+type bucket.
+    Returns ``(None, None)`` when the record is missing or the socket has no
+    serialized name.
     """
     nd = next((n for n in nodes_data if n.get("name") == node_name), None)
     if nd is None:
@@ -1680,8 +1765,10 @@ def _group_socket_record(nodes_data, node_name: str, sid: str,
         sname = s.get("name")
         if not sname:
             return None, None
+        stype = s.get("type")
         occurrence = sum(1 for prev in s_list[:idx]
-                         if prev.get("name") == sname)
+                         if prev.get("name") == sname
+                         and prev.get("type") == stype)
         return sname, occurrence
     return None, None
 
