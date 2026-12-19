@@ -2,6 +2,33 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+
+- **Blender 5.3 `Combine List` round-trips.** `GeometryNodeCombineList` keeps
+  its list items in a collection: the `Item_N` input sockets are generated
+  from `data_type`, and Blender does NOT compact their identifiers when an
+  item is removed (a real export carries `Item_0` + `Item_4` on the same
+  node). The importer now sets `data_type`, recreates one item per serialized
+  `Item_*` input and maps the old identifiers to the new sockets by name and
+  type; the node type is in `_VOLATILE_TYPES`, so defaults and links are
+  matched the same way. Without this, a 5.3 package imported "successfully"
+  but the extra items vanished: `SP - Arc from Line` and `SP - Queen
+  Surface` lost `Item_1..N` sockets, their values and their links (SurfacePsycho
+  0.11.0, 627 groups: 624/627 canonical hashes).
+- **Group-node sockets that repeat a name across types resolve to the right
+  socket.** The group-link fix of 0.4.5 counted the occurrence across every
+  same-named socket, then indexed the list filtered by name+type: the index
+  went out of range and fell back to the FIRST socket of that type, so a
+  later `links.new()` silently replaced an earlier link. SurfacePsycho's
+  `SP - Blend Surface [Intern]` interface has eight INPUT sockets named
+  `Output` of five types; importing `SP - Blend Surfaces` dropped 3 of its 21
+  links to that group (and the same index offset is fixed for the restored
+  default values of group-like nodes). Round-trip of the 627-group SP 0.11.0
+  package: **627/627** canonical hashes, 0 warnings. Regression:
+  `tests/test_combine_list_roundtrip.py` (38 checks, Blender 5.3).
+
 ## [0.4.5] - 2026-11-30
 
 ### Fixed
